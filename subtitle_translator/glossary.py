@@ -52,7 +52,7 @@ class GlossaryStore:
         return GlossaryEntry(source=source, target=target, note=note, mode=mode)
 
     def relevant_terms(self, texts: Iterable[str]) -> List[GlossaryEntry]:
-        haystack = " ".join(texts)
+        haystack = normalize_text(" ".join(texts))
         matched = [
             entry
             for entry in self.entries.values()

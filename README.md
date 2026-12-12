@@ -2,6 +2,22 @@
 
 자막의 원본 타이밍과 인덱스를 완벽하게 보존하면서 자연스러운 한국어로 번역해주는 도구입니다.
 
+## 강좌 전체 번역과 구독 사용
+
+CS231n처럼 강의 사이에 용어를 공유하려면 [강좌 모드 사용법](docs/COURSE.md)을 참고하세요.
+이 모드는 macOS와 Linux에서 로그인된 Codex 또는 Antigravity CLI를 사용합니다. Python 의존성을 설치한 뒤 API 키 설정 없이 시작할 수 있습니다.
+
+```bash
+python -m subtitle_translator.course init target/cs231n_sp25/eng --model gpt-6.3-astra --review-model gpt-6.1-terra
+python -m subtitle_translator.course quota
+python -m subtitle_translator.course run --lecture 1 --jobs 1 --calls 4 --reserve 30
+python -m subtitle_translator.course report
+```
+
+먼저 한 묶음을 번역한 뒤 `translation_artifacts/course/review.html`에서 뜻과 실제 표기를 비교하세요.
+구독 기본량을 넘으면 제공자 설정에 따라 보유 크레딧을 쓸 수 있습니다. 실행기는 호출 전 한도를 확인하며, 남길 비율은 `--reserve`로 정합니다.
+아래의 단일 파일 및 배치 번역 명령은 별도로 과금되는 기존 API 경로입니다.
+
 ## ✨ 주요 기능
 - **완벽한 타이밍 보존**: 원본 영어 자막의 싱크(큐 타이밍과 인덱스)를 그대로 유지합니다.
 - **문맥을 고려한 자연스러운 번역**: 문장을 단순히 1:1로 번역하지 않고, 자막의 길이와 구두점을 기준으로 적절한 단위(블록)를 나누어 번역합니다.

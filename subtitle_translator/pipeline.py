@@ -1505,7 +1505,19 @@ def translate_srt(
     source_fallbacks = metrics.source_fallback_cues - initial_source_fallbacks
     if source_fallbacks:
         raise RuntimeError(f"Translation incomplete: {source_fallbacks} cue(s) retained source text; output not saved")
-    return _finalize_translated_cues(cues, output, config, metrics)
+    final = _finalize_translated_cues(cues, output, config, metrics)
+    if any(source.text.strip() and not target.text.strip() for source, target in zip(cues, final)):
+        raise RuntimeError("Translation incomplete: empty cue; output not saved")
+    offset = 0
+    for block in blocks:
+        part = final[offset:offset + len(block.cues)]
+        offset += len(part)
+        terms = _glossary_terms_for_block(block, glossary_store, config)
+        if any(term.mode == "hard" for term in terms):
+            gate = pre_wrap_gate(block, [EmittedCue(c.index, c.text) for c in part], terms, config)
+            if "glossary_violation" in gate.repair_reasons:
+                raise RuntimeError(f"Unresolved mandatory term near cue {part[0].index}; output not saved")
+    return final
 
 
 def _finalize_translated_cues(
