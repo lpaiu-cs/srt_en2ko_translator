@@ -108,6 +108,17 @@ def log(db, action, actor, data, key=None):
     )
 
 
+def imported_cues(db, key):
+    row = db.execute(
+        "SELECT data FROM revisions WHERE job=? AND action='imported' ORDER BY id LIMIT 1", (key,)
+    ).fetchone()
+    if row:
+        data = json.loads(row["data"])
+        if digest([key, data["cues"]]) != data["checksum"]:
+            raise ValueError("Damaged imported subtitle checkpoint")
+        return data["cues"]
+
+
 def active(db, lecture=None):
     return db.execute(
         """SELECT * FROM jobs WHERE active=1 AND (? IS NULL OR lecture=?)
@@ -199,7 +210,9 @@ def index(db, source, terms, options, actor, *, preview=False, allow_locked=Fals
     return impact
 
 
-def save(db, key, state, draft, faults, *, actor="translator", locked=False, reason=""):
+def save(
+    db, key, state, draft, faults, *, actor="translator", locked=False, reason="", resolved=None
+):
     checksum = digest([key, draft, faults, state, locked])
     with nullcontext() if db.in_transaction else db:
         cursor = db.execute(
@@ -213,7 +226,13 @@ def save(db, key, state, draft, faults, *, actor="translator", locked=False, rea
             db,
             state,
             actor,
-            {"draft": draft, "faults": faults, "locked": locked, "reason": reason},
+            {
+                "draft": draft,
+                "faults": faults,
+                "locked": locked,
+                "reason": reason,
+                **({"resolved": resolved} if resolved else {}),
+            },
             key,
         )
 

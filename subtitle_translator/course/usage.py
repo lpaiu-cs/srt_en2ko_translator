@@ -58,6 +58,15 @@ def usage(db, lecture=None):
     ):
         raise ValueError("Unknown lecture")
     groups, totals, seen = defaultdict(list), defaultdict(list), set()
+    submitted, agents = Counter(), Counter()
+    for row in db.execute(
+        """SELECT r.data FROM revisions r JOIN jobs j ON r.job=j.key
+           WHERE j.active=1 AND r.action='submitted' AND (? IS NULL OR j.lecture=?)""",
+        (lecture, lecture),
+    ):
+        receipt = json.loads(row["data"])
+        submitted[receipt["stage"]] += 1
+        agents[receipt["agent"]] += 1
     review_times = []
     for row in db.execute(
         """SELECT j.lecture,c.job,c.model,c.stage,c.usage,c.seconds,c.status
@@ -84,7 +93,13 @@ def usage(db, lecture=None):
     return {
         "scope": "Active packets only. Excludes discovery and archived jobs. Local reuse is unbilled.",
         "legacy_roles_inferred": legacy,
-        "review_active_seconds": _elapsed(review_times),
+        "agent_submissions": {
+            "total": sum(submitted.values()),
+            "by_stage": dict(submitted),
+            "by_agent": dict(agents),
+            "metered": False,
+        },
+        "review_active_seconds": _elapsed(review_times) if review_times else None,
         "providers": {provider: _summary(rows) for provider, rows in totals.items()},
         "breakdown": [
             {
@@ -97,4 +112,20 @@ def usage(db, lecture=None):
             }
             for (n, stage, provider, model, effort), rows in sorted(groups.items())
         ],
+    }
+
+
+def lecture_totals(db, lectures):
+    """Keep the run response's provider map stable while reporting unmetered work separately."""
+    totals = {n: usage(db, n) for n in sorted(lectures)}
+    return {
+        "lecture_usage": {n: entry["providers"] for n, entry in totals.items()},
+        "lecture_review_active_seconds": {
+            n: entry["review_active_seconds"] for n, entry in totals.items()
+        },
+        "lecture_submissions": {
+            n: entry["agent_submissions"]
+            for n, entry in totals.items()
+            if entry["agent_submissions"]["total"]
+        },
     }

@@ -1,10 +1,26 @@
-# 구독형 모델을 위한 자막 작업 관리 도구
+# 구독형 모델과 에이전트를 위한 자막 작업 관리 도구
 
-영어 SRT를 한국어로 옮길 때 로그인된 Codex와 Antigravity CLI에 초안·검수·수정을 맡깁니다. 이 도구는 강의별 진행 상황, 모델별 의견, 수정 전후 문장과 사용량을 로컬 SQLite에 기록합니다. 검수 중에 한쪽 서비스가 멈춰도 완료된 응답을 재사용할 수 있습니다.
+영어 SRT를 한국어로 옮길 때 현재 대화의 에이전트가 직접 작업하거나 로그인된 Codex와 Antigravity CLI에 초안·검수·수정을 맡길 수 있습니다. 이 도구는 강의별 진행 상황, 검수 의견, 수정 전후 문장과 사용량을 로컬 SQLite에 기록합니다. 검수 중에 한쪽 서비스가 멈춰도 완료된 응답을 재사용할 수 있습니다.
 
 한두 문장을 옮길 때보다 같은 용어가 여러 강의에 걸쳐 나오거나, 수정이 원래 의미를 해치지 않았는지 다시 확인할 때 유용합니다. [CS231n 2025 한국어 자막](https://github.com/lpaiu-cs/cs231n_sp25_kor_sub)과 [18강 번역 과정 점검](docs/COURSE_AUDIT.md)에서 실제 사례를 볼 수 있습니다.
 
-## 한 묶음 시험하기
+## 에이전트로 이어서 작업하기
+
+Python 3.10 이상이면 별도 설치 없이 실행할 수 있습니다. 아래 예시는 `eng`의 영어 자막과 `kor`의 교정본을 새 작업 폴더에 연결합니다. `Lecture 1.srt`에 대응하는 파일은 `Lecture 1.ko.srt`입니다.
+
+```sh
+python -m subtitle_translator --work translation_artifacts/local init eng --model agent --no-terms
+python -m subtitle_translator --work translation_artifacts/local import-srt kor
+python -m subtitle_translator --work translation_artifacts/local --json next --brief
+python -m subtitle_translator --work translation_artifacts/local --json queue --kind boundary
+python -m subtitle_translator --work translation_artifacts/local --json inspect --lecture 1 --cue 63
+```
+
+초안부터 시작하려면 `import-srt`를 건너뛰고 `next --draft-only`를 실행하세요. `next`는 한 묶음의 원문, 지시문, 응답 형식과 작업 ID를 반환합니다. `submit`으로 응답을 저장하고 다시 `next`를 읽으면 됩니다. 이 과정에서 도구가 외부 모델이나 하위 에이전트를 실행하지 않습니다. 가져온 교정본은 검수 전 상태로 보관합니다.
+
+[에이전트 작업 안내](docs/AGENT.md)에 다른 저장소에서 실행하는 방법, 독립 검수, 오류 처리, 한 자막씩 판단을 기록하는 예시가 있습니다.
+
+## 구독 CLI로 한 묶음 시험하기
 
 Windows, macOS, Linux에서 Python 3.10 이상을 사용합니다. 구독 경로는 Python 표준 라이브러리만 사용합니다. 모델을 호출할 때는 사용할 CLI에 미리 로그인하세요. 아래 명령은 저장소 루트에서 실행하며, `eng`는 영어 SRT를 모아 둔 폴더입니다. 한 파일은 폴더 대신 파일 경로를 지정하세요. 기존 명령인 `python -m subtitle_translator.course`도 그대로 동작합니다.
 
@@ -42,6 +58,8 @@ python -m subtitle_translator --work translation_artifacts/cs231n status
 | 수정이 재검사를 통과하지 못함 | 초안을 유지하고 후보와 기각 근거를 남깁니다. |
 | 보류가 있는 강의를 영상과 대조 | `preview --lecture 1`로 검수용 SRT와 보류 목록을 만듭니다. |
 | 강의 전체 검증 또는 승인 완료 | `publish --lecture 1`이 번호·시각·용례와 SRT 재파싱을 확인한 뒤 새 판본을 저장합니다. |
+
+에이전트는 `queue --kind changed`로 초안에서 달라진 자막을, `queue --against kor`로 현재 작업과 외부 교정본의 차이를 봅니다. `queue --kind number --against kor`는 수량을 대조합니다. 예를 들어 `540 million`과 `5억 4천만`은 같은 값으로 보고, `5 million`과 `5억`은 확인 후보로 남깁니다. 경고 개수만으로 오역 수를 판단할 수 없습니다.
 
 ## 안내 문서
 

@@ -28,6 +28,7 @@ REVIEW = obj(
     issues=array(obj(id=INT, kind={"type": "string", "enum": ["fix", "source"]}, reason=STR)),
 )
 PATCH = obj(base=STR, **TRANSLATE["properties"])
+ALIGN = obj(terms=TRANSLATE["properties"]["terms"])
 DISCOVER = obj(proposals=array(obj(term=STR, definition=STR, korean=STR, example=STR)))
 
 DEFAULT_DOMAIN = "Stanford CS231n, deep learning for computer vision"
@@ -49,6 +50,13 @@ form = exact matching Korean wording without particles, evidence = short exact E
 the source or context distinguishing that use. One occurrence per span. For unknown, ambiguous,
 new senses or unreliable transcription use sense="?" for human review. Never guess.
 When fixing a previous draft, correct the listed issues and keep unaffected text and decisions stable.
+"""
+ALIGN_GUIDE = """The Korean cues in translation were supplied by the user. Preserve them.
+For EACH occurrence in mentions, return its id in order, the exact approved sense key, target cue
+id, matching Korean form without particles and a short verbatim English quote as evidence.
+Use the surrounding text and definitions, even when two occurrences of one word differ.
+Each span may justify only one occurrence. Target may move one cue for Korean word order.
+Use sense="?" when uncertain or the text needs changing. A reviewer will handle it.
 """
 CHECK = """Independently check EVERY English cue against the Korean draft and its neighbors.
 Return all input cue ids in checked, in order. Report each material error with its cue id and a short
@@ -77,7 +85,7 @@ the excerpts. Ignore ordinary filler phrases. Return at most 25 proposals. These
 """
 
 
-def request_text(task, data, domain=DEFAULT_DOMAIN):
+def instructions(task, domain=DEFAULT_DOMAIN):
     expanded = (
         CHECK
         + """Use the wider context to check uncertain transcription and ambiguous terms.
@@ -89,12 +97,19 @@ Flag conflicts between literal captions and equations or names for human inspect
         COMMON.format(domain=domain)
         + {
             "translate": GUIDE,
+            "align": ALIGN_GUIDE,
             "review": CHECK,
             "rereview": CHECK,
             "repair": REPAIR,
             "recheck": expanded,
             "discover": MINE,
         }[task]
+    )
+
+
+def request_text(task, data, domain=DEFAULT_DOMAIN):
+    return (
+        instructions(task, domain)
         + "\nDATA\n"
         + json.dumps(data, ensure_ascii=False, separators=(",", ":"))
     )

@@ -95,10 +95,9 @@ def _punctuation_two_line_wrap(text: str, width: int) -> str:
     return best
 
 
-def _is_latin_word_split(text: str, idx: int) -> bool:
-    if idx <= 0 or idx >= len(text):
-        return False
-    return bool(re.fullmatch(r"[A-Za-z0-9]", text[idx - 1]) and re.fullmatch(r"[A-Za-z0-9]", text[idx]))
+# Character-level fallback may split a long Korean phrase, but never a
+# quantity or an identifier such as 1,000,000, -0.01%, GPT-4o or ResNet-50.
+_TECHNICAL_TOKEN = re.compile(r"(?:[+−±-](?=[0-9]))?[A-Za-z0-9]+(?:[.,:/_+×^−-][A-Za-z0-9]+)*%?")
 
 
 def _character_two_line_wrap(text: str, width: int) -> str:
@@ -107,8 +106,13 @@ def _character_two_line_wrap(text: str, width: int) -> str:
 
     best = _wrap_lines_greedy(text, width)
     best_score = None
+    protected = {
+        i
+        for token in _TECHNICAL_TOKEN.finditer(text)
+        for i in range(token.start() + 1, token.end())
+    }
     for split_at in range(1, len(text)):
-        if _is_latin_word_split(text, split_at):
+        if split_at in protected:
             continue
         left = text[:split_at].strip()
         right = text[split_at:].strip()
@@ -121,7 +125,13 @@ def _character_two_line_wrap(text: str, width: int) -> str:
         punctuation_penalty = 0 if left.endswith((",", ".", "!", "?", ":", ";")) else 1
         balance_penalty = abs(left_len - right_len)
         max_len_penalty = max(left_len, right_len)
-        score = (overflow, whitespace_penalty, punctuation_penalty, balance_penalty, max_len_penalty)
+        score = (
+            overflow,
+            whitespace_penalty,
+            punctuation_penalty,
+            balance_penalty,
+            max_len_penalty,
+        )
         if best_score is None or score < best_score:
             best = f"{left}\n{right}"
             best_score = score
