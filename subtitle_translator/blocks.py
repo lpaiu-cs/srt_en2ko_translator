@@ -494,11 +494,13 @@ def build_translation_blocks(cues: List[Cue], config: RuntimeConfig) -> List[Tra
         positions = [cue_pos[cue.index] for cue in draft.cues if cue.index in cue_pos]
         if not positions:
             continue
+        # All drafts share the same source. Reuse the lecture's sentence index.
+        previous, following = _context_for_block(min(positions), max(positions), windows, config)
         blocks.append(
-            hydrate_translation_block(
-                draft.cues,
-                cues,
-                config,
+            TranslationBlock(
+                cues=draft.cues,
+                previous_source_sentences=previous,
+                next_source_sentences=following,
                 low_confidence=draft.low_confidence,
                 lint_reasons=draft.lint_reasons,
                 lint_actions=draft.lint_actions,

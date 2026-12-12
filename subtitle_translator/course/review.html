@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="ko"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>강의 자막 검수</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0 auto;padding:30px 4vw;max-width:1280px;background:#f6f7f4;color:#1e3534;font:15px/1.6 system-ui,sans-serif}
+h1{font-size:26px;letter-spacing:-1px;margin:0} h2{font-size:18px;margin:0}
+small,.muted{color:#536c6a} button,select,input,textarea{background:white;font:inherit;color:inherit;border:1px solid #cfdad4;border-radius:8px;padding:8px 11px;min-width:0}
+button{cursor:pointer} button:disabled{opacity:.45;cursor:auto} button.primary{background:#135b4f;color:white}
+.row{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:12px 0}
+label{display:grid;gap:4px;font-size:14px} .grow{flex:1;min-width:190px}
+article,details{background:white;border:1px solid #dce3dd;border-radius:12px;padding:16px;margin:12px 0;overflow-wrap:anywhere}
+.chip{font-size:13px;color:#14564c;background:#e7f5ef;padding:4px 10px;border-radius:6px}
+.issue{color:#8f3915;background:#fff1df;padding:6px 10px;border-radius:6px}
+.cue{display:grid;grid-template-columns:90px repeat(2,minmax(0,1fr));gap:12px;padding:10px 0;border-top:1px solid #e7ebe9;white-space:pre-line}
+.occ{margin:6px 0;background:#eef5f1;padding:10px;border-radius:6px;font-size:14px}
+summary{cursor:pointer} textarea{width:100%;font:14px/1.7 monospace;white-space:pre}
+@media(max-width:670px){body{padding:16px} .cue{grid-template-columns:1fr;gap:4px} label{width:100%}}
+</style>
+<header><small>CS231n · EN → KO</small>
+<h1>강의 자막 검수</h1>
+<div id="overview" class="muted"></div></header>
+<div class="row">
+<label class="grow">원문 · 번역문 · 용어 검색<input type="search" id="q" placeholder="bias, 편향, 클래스…"></label>
+<label>강의<select id="lecture"><option value="">전체 강의</option></select></label>
+<label>상태<select id="state"><option value="">전체 상태</option></select></label>
+<label>개념<select id="sense"><option value="">전체 개념</option></select></label>
+</div>
+<details><summary>개념별 실제 표기와 사용 횟수</summary><div class="row" id="variants"></div></details>
+<div class="row"><button id="prev">이전</button><span id="page"></span><button id="next">다음</button>
+<button id="save" class="primary" disabled>승인안 내보내기</button></div>
+<main id="content"></main>
+<script>
+const data=/*DATA*/;
+const $=id=>document.getElementById(id);
+const el=(tag,text,cls='')=>{const n=document.createElement(tag);n.textContent=text;n.className=cls;return n};
+const labels={needs_review:'검수 필요',validated:'자동 검증',approved:'승인 잠금',paused:'일시정지',draft:'초안',failed:'실패'};
+const edits=new Map(), forms=new Map();
+let page=0;
+const stored=new Map();
+for(const n of [...new Set(data.jobs.map(j=>j.lecture))])$('lecture').add(new Option(n+'강',n));
+for(const s of new Set(data.jobs.map(j=>j.state)))$('state').add(new Option(labels[s],s));
+for(const [key,form,count] of data.counts){
+ if(!forms.has(key)){forms.set(key,[]);$('sense').add(new Option(key,key))}
+ forms.get(key).push([form,count]);
+ const b=el('button',key+' · '+(form||'연결 실패')+' '+count);
+ b.onclick=()=>{$('sense').value=key;$('q').value=form||'';reset()};
+ $('variants').append(b);
+}
+$('overview').textContent='번역한 묶음 '+data.jobs.length+' / '+data.packets+' · 검수 필요 '+data.jobs.filter(j=>j.state==='needs_review').length+'개 · 용례 '+data.counts.reduce((s,r)=>s+r[2],0)+' / '+data.total+'건';
+$('overview').append(el('div',data.options.model+' ('+(data.options.effort||'low')+') → '+data.options.review_model+' ('+(data.options.review_effort||'low')+') · 용어집 '+data.version.slice(0,10),'muted'));
+function draftEditor(job,article){
+ const d=el('details',''), text=el('textarea',''), notice=el('p',''), reason=el('input','');
+ reason.placeholder='수정 또는 승인 사유';reason.setAttribute('aria-label',reason.placeholder);
+ reason.value=stored.get(job.key+'.reason')||'';
+ text.rows=14;text.setAttribute('aria-label','번역 및 의미 결정 수정');
+ text.value=stored.get(job.key)||JSON.stringify(job.draft,null,2);
+ const button=el('button',edits.has(job.key)?'승인안에서 제외':'변경 내용 승인안에 포함');
+ const invalidate=()=>{edits.delete(job.key);button.textContent='변경 내용 승인안에 포함';count()};
+ text.oninput=()=>{stored.set(job.key,text.value);invalidate()};
+ reason.oninput=()=>{stored.set(job.key+'.reason',reason.value);invalidate()};
+ button.onclick=()=>{
+   if(edits.has(job.key)){invalidate();notice.textContent='';return}
+   try{
+     const draft=JSON.parse(text.value);
+     edits.set(job.key,{key:job.key,checksum:job.checksum,draft,reason:reason.value});
+     notice.textContent='내보낸 뒤 review 명령을 실행하면 최종 검사를 거쳐 잠깁니다.';
+     button.textContent='승인안에서 제외';count();
+   }catch(e){notice.textContent='JSON 형식을 확인하세요.'}
+ };
+ d.append(el('summary','번역 수정 및 승인'),el('p','ko는 자막 본문, sense는 의미, target은 번역된 자막 번호, form은 실제 표기, evidence는 원문 근거입니다. 수정 시 모든 자막과 용례 ID를 유지하세요.','muted'),text,button,notice);
+ d.insertBefore(reason,button);article.append(d);
+}
+function count(){$('save').disabled=!edits.size;$('save').textContent='승인안 내보내기 ('+edits.size+')'}
+function show(){
+ const q=$('q').value.trim().toLowerCase(),sense=$('sense').value;
+ const list=data.jobs.filter(j=>(!$('lecture').value||j.lecture===Number($('lecture').value))&&(!$('state').value||j.state===$('state').value))
+ .map(j=>{
+   const hits=new Set();
+   j.cues.forEach((c,k)=>{
+     const terms=j.links.filter(t=>t.start===c.index);
+     if(sense&&!terms.some(t=>t.concept===sense))return;
+     if(q&&![c.text,j.draft.cues[k].ko,...terms.flatMap(t=>[t.concept,t.form,t.surface])].join(' ').toLowerCase().includes(q))return;
+     hits.add(k);
+   });
+   return {j,hits}
+ }).filter(x=>x.hits.size);
+ $('page').textContent=list.length?(page+1)+' / '+list.length+' 묶음':'표시할 결과 없음';
+ $('prev').disabled=!page;$('next').disabled=page+1>=list.length;
+ $('content').replaceChildren();
+ if(!list.length)return;
+ const {j,hits}=list[page],card=el('article','');
+ card.append(el('h2',j.lecture+'강 · #'+j.cues[0].index+' – #'+j.cues.at(-1).index+' · '+labels[j.state]));
+ for(const problem of j.issues)card.append(el('p','#'+problem.id+' '+problem.reason,'issue'));
+ const visible=new Set(hits);
+ for(const i of hits){
+   visible.add(i-1);visible.add(i+1);
+   for(const t of j.links.filter(t=>t.start===j.cues[i].index))visible.add(j.cues.findIndex(c=>c.index===t.target));
+ }
+ j.cues.forEach((c,i)=>{
+   if(!visible.has(i))return;
+   const row=el('div','','cue'+(hits.has(i)?'':' muted'));
+   row.append(el('small','#'+c.index+'\n'+c.start.slice(0,8)),el('div',c.text),el('div',j.rendered[i]));
+   card.append(row);
+   for(const t of j.links.filter(t=>t.start===c.index)){
+     const rule=data.terms[t.term]?.senses[t.sense];
+     const part=el('div','','occ');
+     part.append(el('div',t.surface+' → '+(t.span?t.form:'연결 실패')+' · #'+t.target+' · '+t.concept),
+                 el('div','근거 “'+t.evidence+'” · '+(rule?rule.definition+' · 허용 표기 '+rule.targets.join(', '):'검토 필요'),'muted'));
+     card.append(part);
+   }
+ });
+ draftEditor(j,card);$('content').append(card)
+}
+function reset(){page=0;show()}
+for(const k of ['q','lecture','state','sense'])$(k).oninput=reset;
+$('next').onclick=()=>{page++;show()};$('prev').onclick=()=>{page--;show()};
+$('save').onclick=()=>{
+ const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify([...edits.values()],null,2)],{type:'application/json'}));
+ a.download='approvals.json';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),5000)
+};
+show()
+</script>
+</html>

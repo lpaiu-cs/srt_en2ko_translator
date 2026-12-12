@@ -1,0 +1,476 @@
+from __future__ import annotations
+
+import copy
+import json
+import os
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+from subtitle_translator.course import (
+    agy,
+    catalog,
+    codex,
+    estimate,
+    review,
+    store,
+    workflow,
+)
+from subtitle_translator.course.__main__ import execute, parser
+from subtitle_translator.models import Cue
+from subtitle_translator.srt_io import read_srt, write_srt
+
+
+def line(n, text):
+    return Cue(n, f"00:00:{n * 5:02d},000", f"00:00:{n * 5 + 4:02d},500", text)
+
+
+def label(mention, sense, form, target=None):
+    return {
+        "id": mention["id"],
+        "sense": sense,
+        "target": target or mention["start"],
+        "form": form,
+        "evidence": mention["surface"],
+    }
+
+
+class ProjectTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.work = self.root / "output"
+        self.src = self.root / "source"
+        self.src.mkdir()
+        self.file = self.src / "Lecture 1.srt"
+        self.cues = [line(2, "The bias term."), line(4, "Social bias.")]
+        write_srt(self.cues, self.file)
+        self.terms = json.loads(catalog.DEFAULT_TERMS.read_text(encoding="utf-8"))
+        self.options = {"model": "gpt-6-luna", "review_model": "gpt-6.1-terra", "size": 20, "repairs": 1}
+        cm = store.project(self.work, create=True)
+        self.db = cm.__enter__()
+        self.addCleanup(cm.__exit__, None, None, None)
+        self.index()
+        self.packet = json.loads(self.row()["packet"])
+        a, b = self.packet["mentions"]
+        self.draft = {
+            "cues": [{"id": 2, "ko": "바이어스 항입니다."}, {"id": 4, "ko": "사회적 편견입니다."}],
+            "terms": [label(a, "additive", "바이어스"), label(b, "human", "편견")],
+        }
+        self.clean = {"checked": [2, 4], "issues": []}
+        self.provider = Mock()
+        self.provider.last = {"input_tokens": 200, "cached_input_tokens": 150, "output_tokens": 50}
+
+    def index(self, **kwargs):
+        return store.index(self.db, self.src, self.terms, self.options, "tester", **kwargs)
+
+    def row(self):
+        return store.active(self.db)[0]
+
+    def run_job(self, *responses):
+        self.provider.request.side_effect = responses
+        return workflow.Runner(self.db, self.provider, len(responses)).run_job(self.row())
+
+    def edit(self):
+        return {"key": self.row()["key"], "checksum": self.row()["checksum"], "draft": self.draft}
+
+    def test_context_senses_and_verified_release(self):
+        self.assertEqual(self.run_job(self.draft, self.clean), "validated")
+        result = review.report(self.db, self.work)
+        self.assertEqual(result["decisions"], 2)
+        decisions = [json.loads(l) for l in (self.work / "decisions.jsonl").read_text().splitlines()]
+        self.assertEqual([r["concept"] for r in decisions], ["bias.additive", "bias.human"])
+        self.assertEqual(decisions[1]["actual"], "편견")
+        path = workflow.publish(self.db, self.work)
+        self.assertTrue((path / "complete.json").exists())
+        actual = read_srt(path / "Lecture 1.ko.srt")
+        self.assertEqual([line(2, "바이어스 항입니다."), line(4, "사회적 편견입니다.")], actual)
+        self.assertEqual(self.run_job(), "validated")
+        self.assertEqual(self.provider.request.call_count, 2)
+        write_srt([line(2, "Changed.")], self.file)
+        with self.assertRaisesRegex(ValueError, "Changed source"):
+            workflow.publish(self.db, self.work)
+
+    def test_anchors_variants_quotes_and_missing_links(self):
+        for field, value, reason in [
+            ("sense", "?", "unknown_sense"),
+            ("form", "편견", "glossary_violation"),
+            ("evidence", "a fabricated quote", "ungrounded_evidence"),
+            ("target", 3, "invalid_alignment"),
+        ]:
+            with self.subTest(field=field):
+                draft = copy.deepcopy(self.draft)
+                draft["terms"][0][field] = value
+                faults = workflow.check(self.packet, draft, store.configuration())[2]
+                self.assertIn(reason, faults[0]["reason"])
+        self.draft["cues"][1]["ko"] = ""
+        faults = workflow.check(self.packet, self.draft, store.configuration())[2]
+        self.assertEqual(faults[0]["reason"], "empty")
+
+    def test_disallow_reused_span_allow_adjacent(self):
+        t = self.draft["terms"]
+        t[1].update(target=2, form="바이어스", sense="additive")
+        self.assertIn(
+            "missing_or_reused_form",
+            workflow.check(self.packet, self.draft, store.configuration())[2][0]["reason"],
+        )
+        t[0].update(target=4, form="편견", sense="human")
+        self.assertFalse(workflow.check(self.packet, self.draft, store.configuration())[2])
+
+    def test_incomplete_malformed_or_reordered_cues_are_not_released(self):
+        for rows in (
+            [{"id": 2, "ko": "가"}],
+            list(reversed(self.draft["cues"])),
+            self.draft["cues"][:1] * 2,
+        ):
+            with self.assertRaises(codex.BadReply):
+                workflow.structure(self.packet, {**self.draft, "cues": rows})
+        with self.assertRaises(codex.BadReply):
+            self.run_job({}, {"terms": []})
+        self.assertEqual(self.row()["status"], "failed")
+        self.assertEqual(self.provider.request.call_count, 2)
+        with self.assertRaisesRegex(ValueError, "still failed"):
+            workflow.publish(self.db, self.work)
+
+    def test_pause_resume_replays_same_review_and_repairs_once(self):
+        bad = {"checked": [2, 4], "issues": [{"id": 2, "reason": "오역"}]}
+        with self.assertRaises(codex.Paused):
+            self.run_job(self.draft, bad, codex.Paused("limit"))
+        self.assertEqual(self.row()["status"], "paused")
+        better = copy.deepcopy(self.draft)
+        better["cues"][0]["ko"] = "바이어스 항이죠."
+        self.assertEqual(self.run_job(better, self.clean), "validated")
+        self.assertEqual(self.provider.request.call_count, 5)
+        self.assertEqual(
+            [x.args[0] for x in self.provider.request.call_args_list],
+            ["gpt-6-luna"] + ["gpt-6.1-terra"] * 4,
+        )
+        self.assertEqual(estimate.estimate(self.db)["through_review"]["sample_calls"], 4)
+
+    def test_interruption_and_bad_review_never_mark_done(self):
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_job(self.draft, KeyboardInterrupt())
+        with self.assertRaises(codex.BadReply):
+            self.run_job({"checked": [4], "issues": []}, {"checked": [], "issues": []})
+        self.assertEqual(self.row()["status"], "failed")
+        self.assertEqual(self.run_job(self.clean), "validated")
+
+    def test_review_lock_rollback_and_preview(self):
+        self.run_job(self.draft, self.clean)
+        revision = self.db.execute("SELECT max(id) FROM revisions").fetchone()[0]
+        edit = self.edit()
+        review.review(self.db, [edit], "kim")
+        self.assertTrue(self.row()["locked"])
+        with self.assertRaisesRegex(ValueError, "Stale"):
+            review.review(self.db, [edit], "lee")
+        self.terms["bias"]["senses"]["human"]["targets"] = ["편향"]
+        self.assertEqual(self.index(preview=True)["locked"], 1)
+        with self.assertRaisesRegex(ValueError, "Locked"):
+            self.index()
+        review.rollback(self.db, revision, "kim")
+        self.assertFalse(self.row()["locked"])
+        self.assertEqual(self.index()["changed"], 1)
+        self.assertEqual(self.row()["status"], "pending")
+
+    def test_unrelated_glossary_edit_preserves_jobs_and_manual_edits_are_checked(self):
+        self.run_job(self.draft, self.clean)
+        self.terms.pop("class")
+        self.assertEqual(self.index()["reused"], 1)
+        edit = self.edit()
+        edit["draft"]["cues"][0]["ko"] = "다른 말"
+        with self.assertRaisesRegex(ValueError, "Resolve"):
+            review.review(self.db, [edit], "kim")
+        self.assertEqual(self.row()["status"], "validated")
+
+    def test_drift_corruption_and_cache_corruption(self):
+        with self.assertRaises(codex.Paused):
+            self.run_job(self.draft)
+        self.db.execute("UPDATE calls SET response='{}'")
+        with self.assertRaisesRegex(ValueError, "Corrupt cached"):
+            self.run_job(self.clean)
+        self.db.execute("UPDATE jobs SET status='approved'")
+        with self.assertRaisesRegex(ValueError, "Damaged"):
+            workflow.publish(self.db, self.work)
+
+    def test_unknown_held_and_duplicate_writer_refused(self):
+        with self.assertRaisesRegex(RuntimeError, "Another course"):
+            with store.project(self.work):
+                pass
+        self.draft["terms"][0]["sense"] = "?"
+        self.assertEqual(self.run_job(self.draft), "needs_review")
+        with self.assertRaisesRegex(ValueError, "needs_review"):
+            workflow.publish(self.db, self.work)
+
+    def test_backup_and_newer_options(self):
+        dest = self.root / "copy.db"
+        store.backup(self.db, dest)
+        db = sqlite3.connect(dest)
+        self.addCleanup(db.close)
+        self.assertEqual(db.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+        with self.assertRaises(FileExistsError):
+            store.backup(self.db, dest)
+        self.options.update(effort="high", review_effort="medium")
+        self.index()
+        self.run_job(self.draft, self.clean)
+        self.assertEqual(
+            [x.kwargs["effort"] for x in self.provider.request.call_args_list], ["high", "medium"]
+        )
+
+    def test_new_candidates_are_not_auto_approved(self):
+        with self.db:
+            self.db.execute(
+                "UPDATE settings SET value=? WHERE name='candidates'",
+                (catalog.encode([{"term": "new term", "examples": [[1, 2, "a new term"]]}]),),
+            )
+        entry = {"term": "new term", "definition": "설명", "korean": "새 용어", "example": "a new term"}
+        self.provider.request.return_value = {"proposals": [entry, {**entry, "example": "made up"}]}
+        result = workflow.Runner(self.db, self.provider, 1).discover(1)
+        self.assertEqual(result["proposals"], [entry])
+        self.assertEqual(len(result["unverified"]), 1)
+        self.assertEqual(store.setting(self.db, "terms"), self.terms)
+
+    def test_longest_multi_cue_surface(self):
+        cues = [line(2, "a self"), line(4, "attention and"), line(5, "self\nattention")]
+        names = catalog.lexicon(self.terms)
+        mentions = catalog.occurrences(cues, names)
+        self.assertEqual([x["term"] for x in mentions], ["self_attention"] * 2)
+        self.assertEqual((mentions[0]["start_char"], mentions[0]["end_char"]), (2, 9))
+        packets = list(catalog.packets(1, self.file, cues, self.terms, names, store.configuration(), 1))
+        self.assertEqual([c["index"] for p in packets for c in p["cues"]], [2, 4, 5])
+        self.assertIn(4, [c["index"] for c in packets[0]["cues"]])
+
+    def test_reject_invalid_times(self):
+        write_srt([Cue(1, "00:00:02,000", "00:00:01,000", "Bad")], self.file)
+        with self.assertRaises(ValueError):
+            self.index()
+
+    def test_unsafe_markup_cannot_close_report_data_script(self):
+        self.draft["cues"][0]["ko"] = "바이어스 </script>"
+        store.save(self.db, self.row()["key"], "draft", self.draft, [])
+        page = Path(review.report(self.db, self.work)["report"]).read_text()
+        self.assertEqual(page.count("</script>"), 1)
+
+    def test_reviewer_flags_and_corrected_revision(self):
+        self.run_job(self.draft, self.clean)
+        change = self.edit()
+        change["issues"] = [{"id": 4, "reason": "원문과 대조 필요"}]
+        review.review(self.db, [change], "reviewer", flag=True)
+        self.assertEqual(self.row()["status"], "needs_review")
+        with self.assertRaises(ValueError):
+            workflow.publish(self.db, self.work)
+        review.review(self.db, [{**self.edit(), "reason": "checked recording"}], "human")
+        self.assertTrue(self.row()["locked"])
+        self.assertIn(
+            "checked recording",
+            self.db.execute("SELECT data FROM revisions ORDER BY id DESC").fetchone()[0],
+        )
+
+    def test_recheck_never_clears_existing_issues(self):
+        self.run_job(self.draft, self.clean)
+        reply = {"checked": [2, 4], "issues": [{"id": 2, "reason": "원문 확인"}]}
+        self.provider.request.side_effect = [reply]
+        runner = workflow.Runner(self.db, self.provider, 1)
+        runner.recheck(self.row(), "reviewer")
+        runner.recheck(self.row(), "reviewer")
+        self.assertEqual(self.row()["status"], "needs_review")
+        self.assertEqual(len(json.loads(self.row()["faults"])), 1)
+
+    def test_audit_counts_misses_and_verified_release(self):
+        from subtitle_translator.course.audit import audit, verify_release
+
+        ref = [
+            {
+                "lecture": 1,
+                "id": "2.4",
+                "term": "bias",
+                "sense": "additive",
+                "target": 2,
+                "span": [0, 4],
+            },
+            {"lecture": 1, "id": "4.7", "term": "bias", "sense": "human"},
+            {"lecture": 1, "id": "4.0", "term": "social", "sense": "adjective"},
+        ]
+        self.assertEqual(audit(self.db, ref)["reference"]["checked"], 0)
+        self.run_job(self.draft, self.clean)
+        score = audit(self.db, ref)["reference"]
+        self.assertEqual(score["detected"], 2)
+        self.assertEqual(score["sense_accuracy_on_checked"], 1)
+        self.assertEqual(score["alignment_accuracy_on_checked"], 1)
+        dest = workflow.publish(self.db, self.work)
+        self.assertEqual(verify_release(dest)["verified"], 1)
+        (dest / "Lecture 1.ko.srt").write_text("truncated")
+        with self.assertRaisesRegex(ValueError, "checksum"):
+            verify_release(dest)
+
+    def test_no_implicit_cross_provider_and_agy_defaults(self):
+        args = ["--work", str(self.root / "test"), "init", str(self.src), "--model", agy.NEON]
+        with self.assertRaisesRegex(ValueError, "cross-provider"):
+            execute(parser().parse_args(args + ["--review-model", "gpt-6.1-terra"]))
+        execute(parser().parse_args(args))
+        with store.project(self.root / "test", readonly=True) as db:
+            self.assertEqual(store.setting(db, "options")["review_model"], agy.NEON)
+
+    def test_grouped_calls_resume_from_draft(self):
+        root = self.root / "batch"
+        self.file.with_name("Lecture 2.srt").write_bytes(self.file.read_bytes())
+        cmd = ["--work", str(root)]
+        execute(parser().parse_args(cmd + ["init", str(self.src)]))
+        self.provider.request.side_effect = [self.draft, self.draft, self.clean, self.clean]
+        with patch("subtitle_translator.course.__main__.Subscriptions", return_value=self.provider):
+            for state in ("draft", "validated"):
+                result = execute(parser().parse_args(cmd + ["run", "--calls", "2", "--group", "2"]))
+                self.assertEqual(result["project"], {state: 2})
+        self.assertEqual(self.provider.request.call_count, 4)
+
+    def test_unknown_sense_cannot_be_approved(self):
+        self.run_job(self.draft, self.clean)
+        self.draft["terms"][0]["sense"] = "?"
+        with self.assertRaisesRegex(ValueError, "Resolve"):
+            review.review(self.db, [self.edit()], "abc")
+
+
+class ProvidersTest(unittest.TestCase):
+    def test_no_provider_credentials(self):
+        with patch.dict(
+            os.environ, OPENAI_API_KEY="fake", GEMINI_API_KEY="fake", OPENAI_BASE_URL="fake"
+        ):
+            self.assertFalse(
+                {"OPENAI_API_KEY", "GEMINI_API_KEY", "OPENAI_BASE_URL"} & codex._environment().keys()
+            )
+
+    def test_codex_events_and_wrong_effort(self):
+        event = {"type": "item.completed", "item": {"type": "agent_message", "text": "{}"}}
+        end = {"type": "turn.completed", "usage": {"input_tokens": 123}}
+        raw = "\n".join(map(json.dumps, [event, end]))
+        self.assertEqual(codex._parse(raw, 0), ({}, {"input_tokens": 123}))
+        with self.assertRaises(codex.Paused):
+            codex._parse(raw, 1)
+        with self.assertRaises(codex.Paused):
+            codex._parse(raw.replace("agent_message", "command_execution"), 0)
+        with patch.object(codex, "subscription", return_value={"models": {"gpt-6.3-astra": ["low"]}}):
+            with self.assertRaisesRegex(codex.Paused, "effort"):
+                codex.Codex().request("gpt-6.3-astra", "", {}, effort="instant")
+
+    def test_agy_must_match_model_and_forbid_tools(self):
+        model = "gemini-4-hydrogen-low"
+        events = [
+            {"event": "init", "init": {"model": model}},
+            {"event": "step_update", "step_update": {"step_type": "finish"}},
+            {
+                "event": "result",
+                "result": {
+                    "status": "SUCCESS",
+                    "num_turns": 2,
+                    "structured_output": {"terms": []},
+                    "usage": {"input_tokens": 101, "cache_read_tokens": 90},
+                },
+            },
+        ]
+        raw = "\n".join(map(json.dumps, events))
+        self.assertEqual(agy._parse(raw, model)[1]["cached_input_tokens"], 90)
+        with self.assertRaises(codex.Paused):
+            agy._parse(raw, "other")
+        with self.assertRaises(codex.Paused):
+            agy._parse(raw.replace("finish", "run_command"), model)
+
+    def test_agy_stops_on_either_bucket(self):
+        buckets = [
+            {"window": "weekly", "remaining_fraction": 0.9},
+            {"window": "5h", "remaining_fraction": 0.15},
+        ]
+        data = {
+            "status": "SUCCESS",
+            "command": {
+                "data": {
+                    "groups": [
+                        {"name": "Gemini Models", "description": "Gemini 4 Hydrogen", "buckets": buckets}
+                    ]
+                }
+            },
+        }
+        with patch.object(agy, "_run", return_value=json.dumps(data)):
+            with self.assertRaises(codex.Paused):
+                agy.Antigravity(20).request(agy.HYDROGEN, "", {})
+            self.assertEqual(agy.quota(10)["5h"]["remaining"], 15)
+
+    def test_cost_does_not_double_count_cache_or_reasoning(self):
+        u = {
+            "input_tokens": 1000000,
+            "cached_input_tokens": 750000,
+            "output_tokens": 100000,
+            "thinking_tokens": 100,
+        }
+        self.assertAlmostEqual(estimate.cost("gpt-6.3-astra", u), 6.30)
+        self.assertAlmostEqual(estimate.cost("gemini-4-hydrogen", u, False), 1.6875)
+        self.assertIsNone(estimate.cost("unlisted", u))
+        self.assertIsNone(estimate.cost("gemini-4-hydrogen", u, rates=estimate.RATES))
+
+    def test_agy_separate_cache_counter(self):
+        usage = {
+            "input_tokens": 4603,
+            "cached_input_tokens": 15742,
+            "output_tokens": 3928,
+            "thinking_tokens": 2925,
+        }
+        self.assertEqual(estimate.inputs(agy.NEON, usage), 20345)
+        self.assertAlmostEqual(
+            estimate.cost(agy.NEON, usage), (4603 * 3 + 15742 * 0.15 + 3928 * 15) / 1e6
+        )
+        self.assertAlmostEqual(estimate.cost(agy.NEON, usage, False), (20345 * 3 + 3928 * 15) / 1e6)
+
+    def test_codex_account_guard(self):
+        import io
+
+        for account, windows in [
+            ({"type": "apiKey"}, {}),
+            ({"type": "chatgpt"}, {}),
+            ({"type": "chatgpt"}, {"primary": {"usedPercent": 10}, "secondary": {"usedPercent": 95}}),
+        ]:
+            with self.subTest(account=account, windows=windows):
+                process = Mock()
+                process.stdin = io.StringIO()
+                process.stdout = io.StringIO(
+                    "\n".join(
+                        json.dumps({"id": i, "result": obj})
+                        for i, obj in [(1, {}), (2, {"account": account}), (3, {"rateLimits": windows})]
+                    )
+                )
+                with patch.object(codex.subprocess, "Popen", return_value=process):
+                    with self.assertRaises(codex.Paused):
+                        codex.subscription(reserve=15)
+                    process.terminate.assert_called_once()
+
+    def test_unapproved_cross_provider_stops(self):
+        from subtitle_translator.course.__main__ import Subscriptions
+
+        provider = Subscriptions(30)
+        with (
+            patch.object(provider.google, "request", side_effect=codex.Paused),
+            patch.object(provider.openai, "request") as other,
+        ):
+            with self.assertRaises(codex.Paused):
+                provider.request(agy.HYDROGEN, "", {})
+            other.assert_not_called()
+
+    def test_legacy_glossary_and_empty_cues(self):
+        from subtitle_translator.glossary import GlossaryStore
+        from subtitle_translator.models import (
+            EmittedCue,
+            GlossaryEntry,
+            TranslationBlock,
+        )
+        from subtitle_translator.quality import pre_wrap_gate
+
+        terms = GlossaryStore(None)
+        terms.entries["neural network"] = GlossaryEntry(
+            source="neural network", target="신경망", note="", mode="hard"
+        )
+        self.assertEqual(len(terms.relevant_terms(["neural\nnetwork"])), 1)
+        block = TranslationBlock([line(1, "Intro."), line(2, "Conclusion.")])
+        reasons = pre_wrap_gate(
+            block, [EmittedCue(1, "도입입니다."), EmittedCue(2, "")], [], store.configuration()
+        ).repair_reasons
+        self.assertIn("cue_empty", reasons)

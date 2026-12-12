@@ -1,0 +1,52 @@
+{
+  "bias": {"forms":["bias","biases"],"senses":{
+    "additive":{"definition":"A learned additive parameter, e.g. Wx+b, vector or bias term. Not data bias.","targets":["바이어스"]},
+    "adam":{"definition":"Bias correction for initial moment estimates in Adam.","targets":["편향 보정","편향"]},
+    "data":{"definition":"Skew in training data or its statistical consequence.","targets":["편향"]},
+    "human":{"definition":"Human cognition, social or ethical bias.","targets":["편향","편견"]},
+    "inductive":{"definition":"A prior assumption about a learning problem.","targets":["귀납적 편향","편향"]}
+  }},
+  "class":{"forms":["class","classes"],"senses":{
+    "course":{"definition":"A course, lesson or lecture, including a class name.","targets":["수업","강의","강좌","과목","강"]},
+    "students":{"definition":"Students in the room.","targets":["여러분","수강생","학생","다 함께"]},
+    "category":{"definition":"A predicted category, score, label, or class activation.","targets":["클래스"]},
+    "programming":{"definition":"A type in software such as a Python or PyTorch class.","targets":["클래스"]},
+    "family":{"definition":"A kind or family of algorithms, functions or models.","targets":["계열","종류","부류","함수군","모델군"]}
+  }},
+  "class_token":{"forms":["class token","class tokens"],"senses":{"token":{"definition":"Transformer classification token.","targets":["클래스 토큰","CLS 토큰"]}}},
+  "first_class":{"forms":["first class citizen","first-class citizen"],"senses":{"idiom":{"definition":"A fundamental, first-class element.","targets":["핵심 요소","일급 객체","핵심"]}}},
+  "head":{"forms":["head","heads"],"senses":{
+    "attention":{"definition":"One parallel attention or prediction head in a network.","targets":["헤드"]},
+    "body":{"definition":"Physical head of an animal or person.","targets":["머리"]},
+    "mental":{"definition":"Imagine or calculate mentally, in your head.","targets":["머릿속","암산","상상"]},
+    "leader":{"definition":"Person in charge.","targets":["책임자","수장","대표","학과장"]}
+  }},
+  "comparison":{"forms":["head to head","head-to-head"],"senses":{"idiom":{"definition":"Compare outputs directly.","targets":["직접","맞비교","일대일","정면"]}}},
+  "attention":{"forms":["attention"],"senses":{
+    "operator":{"definition":"Attention mechanism, weights or maps in ML.","targets":["어텐션"]},
+    "ordinary":{"definition":"Human focus or interest, pay attention.","targets":["주목","주의","관심","집중","유의","눈여겨"]}
+  }},
+  "self_attention":{"forms":["self-attention","self attention"],"senses":{"operator":{"definition":"Attention within a sequence.","targets":["셀프 어텐션"]}}},
+  "cross_attention":{"forms":["cross-attention","cross attention"],"senses":{"operator":{"definition":"Attention between sequences.","targets":["크로스 어텐션"]}}},
+  "regularization":{"forms":["regularization","regularisation"],"senses":{"penalty":{"definition":"Generalization or overfitting control, e.g. a penalty on weights.","targets":["규제","정규화 규제"]}}},
+  "normalization":{"forms":["normalization","normalisation"],"senses":{"scale":{"definition":"Normalize a scale or distribution.","targets":["정규화"]}}},
+  "batch_norm":{"forms":["batch normalization","batch norm","BatchNorm"],"senses":{"layer":{"definition":"Batch normalization layer.","targets":["배치 정규화","BatchNorm"]}}},
+  "gradient_descent":{"forms":["gradient descent"],"senses":{"optimization":{"definition":"Descending the gradient.","targets":["경사 하강법","경사 하강"]}}},
+  "sgd":{"forms":["stochastic gradient descent","SGD"],"senses":{"optimization":{"definition":"Stochastic gradient descent. Keep SGD for the abbreviation.","targets":["확률적 경사 하강법","SGD"]}}},
+  "network":{"forms":["neural network","neural networks","neural net","neural nets"],"senses":{"model":{"definition":"Artificial neural network.","targets":["신경망"]}}},
+  "cnn":{"forms":["convolutional neural network","convolutional neural networks","CNN","CNNs"],"senses":{"model":{"definition":"Convolutional neural network. Keep CNN for the abbreviation.","targets":["합성곱 신경망","CNN"]}}},
+  "backprop":{"forms":["backpropagation","back propagation","backprop","back-propagation"],"senses":{"training":{"definition":"Error backpropagation.","targets":["역전파"]}}},
+  "deep_learning":{"forms":["deep learning"],"senses":{"field":{"definition":"Deep learning.","targets":["딥러닝"]}}},
+  "vision":{"forms":["computer vision"],"senses":{"field":{"definition":"Computer vision.","targets":["컴퓨터 비전"]}}},
+  "ml":{"forms":["machine learning"],"senses":{"field":{"definition":"Machine learning.","targets":["머신러닝"]}}},
+  "attention_mechanism":{"forms":["attention mechanism","attention mechanisms"],"senses":{"operator":{"definition":"An attention module.","targets":["어텐션 메커니즘"]}}},
+  "learning_rate":{"forms":["learning rate","learning rates"],"senses":{"training":{"definition":"Optimization step size.","targets":["학습률"]}}},
+  "loss_function":{"forms":["loss function","loss functions"],"senses":{"training":{"definition":"Objective loss function.","targets":["손실 함수"]}}},
+  "ground_truth":{"forms":["ground truth","ground-truth"],"senses":{"reference":{"definition":"Reference data for evaluation or training.","targets":["정답","실측값"]}}},
+  "feature_map":{"forms":["feature map","feature maps"],"senses":{"activation":{"definition":"Feature map.","targets":["특징 맵"]}}},
+  "imagenet":{"forms":["ImageNet"],"senses":{"dataset":{"definition":"Preserve dataset name.","targets":["ImageNet"]}}},
+  "pytorch":{"forms":["PyTorch"],"senses":{"library":{"definition":"Preserve library name.","targets":["PyTorch"]}}},
+  "transformer":{"forms":["transformer","transformers"],"senses":{"model":{"definition":"Transformer architecture.","targets":["트랜스포머","Transformer"]}}},
+  "overfit":{"forms":["overfitting","over-fitting"],"senses":{"training":{"definition":"Overfitting to training data.","targets":["과적합"]}}},
+  "embedding":{"forms":["embedding","embeddings"],"senses":{"representation":{"definition":"Embedding of an input.","targets":["임베딩"]}}}
+}

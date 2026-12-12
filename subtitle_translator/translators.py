@@ -1667,6 +1667,8 @@ class OpenAIChatTranslator(BaseTranslator):
         cues = block.cues
         return {
             "task": "subtitle_phase2_repair",
+            "left_context": block.previous_source_sentences if self.config.use_context_window else [],
+            "right_context": block.next_source_sentences if self.config.use_context_window else [],
             "boundary_lint": {
                 "lint_flags": block.lint_reasons,
                 "lint_actions": block.lint_actions,

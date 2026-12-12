@@ -467,6 +467,8 @@ def pre_wrap_gate(
 
     if not tgt_texts or not tgt_texts[0]:
         repair.append("first_cue_empty")
+    if any(not text for text in tgt_texts[1:]):
+        repair.append("cue_empty")
 
     expected = _expected_shares(block)
     tgt_chars, tgt_shares = _target_shares(emitted_cues)
