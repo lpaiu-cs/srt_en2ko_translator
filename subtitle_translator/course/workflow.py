@@ -113,7 +113,7 @@ def check(packet, draft, cfg):
     source = normalize_text(
         " ".join(packet["before"] + [c.text for c in cues] + packet["after"])
     ).casefold()
-    used = set()
+    aligned = []
     for m, choice in zip(packet["mentions"], draft["terms"]):
         idx, target, sense = m["start"], choice["target"], choice["sense"]
         rule = packet["terms"][m["term"]].get(sense)
@@ -130,6 +130,12 @@ def check(packet, draft, cfg):
         if target not in pos or not pos[idx] - 1 <= pos[target] <= pos[m["end"]] + 1:
             flag(idx, "invalid_alignment " + m["id"])
             continue
+        aligned.append((form, link))
+    # Reserve longer terms first (편향 보정 before 편향). Keep the returned
+    # links in source order even when Korean word order differs.
+    used = set()
+    for form, link in sorted(aligned, key=lambda pair: len(pair[0]), reverse=True):
+        target = link["target"]
         text = wrapped[pos[target]].text
         pattern = r"\s+".join(re.escape(word) for word in form.split())
         if re.fullmatch(r"[A-Za-z0-9]+", form):
@@ -141,7 +147,7 @@ def check(packet, draft, cfg):
                 link["span"] = list(match.span())
                 break
         if link["span"] is None:
-            flag(idx, "missing_or_reused_form " + m["id"])
+            flag(link["start"], "missing_or_reused_form " + link["id"])
     return wrapped, links, issues
 
 
@@ -159,7 +165,7 @@ class Runner:
         effort = self.options.get(role, "low")
         fingerprint = digest([model, prompt, schema, VERSION] + ([] if effort == "low" else [effort]))
         cached = self.db.execute(
-            """SELECT response, checksum FROM calls
+            """SELECT id, job, response, checksum FROM calls
             WHERE fingerprint=? AND status='ok' ORDER BY id DESC LIMIT 1""",
             (fingerprint,),
         ).fetchone()
@@ -169,6 +175,17 @@ class Runner:
                 raise ValueError("Corrupt cached response")
             validate_json(reply, schema)
             validate(reply)
+            if cached["job"] != key:
+                # A new job can share a draft with an older reviewer configuration.
+                # Keep its sample metrics once, without copying the response.
+                with self.db:
+                    self.db.execute(
+                        """INSERT INTO calls(job,stage,model,fingerprint,status,seconds,usage)
+                           SELECT ?,stage,model,fingerprint,'reused',seconds,usage FROM calls
+                           WHERE id=? AND NOT EXISTS (
+                               SELECT 1 FROM calls WHERE job=? AND fingerprint=? AND status='reused')""",
+                        (key, cached["id"], key, fingerprint),
+                    )
             return ordered(reply, schema)
         for attempt in range(2):
             if self.budget <= 0:

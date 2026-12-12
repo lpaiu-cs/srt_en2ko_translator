@@ -6,6 +6,7 @@ import json
 from collections import Counter
 from pathlib import Path
 
+from ..quality import numeric_tokens
 from .catalog import digest, encode
 from .store import active, atomic_write, configuration, limits, save, setting, verified
 from .workflow import VERSION, check
@@ -89,6 +90,18 @@ def rollback(db, revision, actor):
     )
 
 
+def number_notes(cues, wrapped):
+    # "32 filters and 32 channels" may be translated as "필터와 채널 각각 32개".
+    # Show the change to a reader without turning it into a publication veto.
+    source = Counter(n for c in cues for n in numeric_tokens(c["text"]))
+    target = Counter(n for c in wrapped for n in numeric_tokens(c.text))
+    return [
+        f"숫자 {n} 표기가 {count}회에서 {target[n]}회로 줄었습니다. 수량이 모두 전달되는지 확인하세요."
+        for n, count in source.items()
+        if 0 < target[n] < count
+    ]
+
+
 def report(db, out):
     options = setting(db, "options")
     cfg = configuration()
@@ -117,6 +130,7 @@ def report(db, out):
                 "lecture": row["lecture"],
                 "cues": p["cues"],
                 "issues": faults,
+                "notes": number_notes(p["cues"], wrapped),
                 "links": links,
                 "rendered": [c.text for c in wrapped],
             }

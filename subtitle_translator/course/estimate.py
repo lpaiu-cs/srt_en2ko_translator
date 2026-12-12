@@ -83,21 +83,25 @@ def estimate(db, usd_per_point=None):
     total = db.execute("SELECT count(*) FROM jobs WHERE active=1").fetchone()[0]
     groups = defaultdict(list)
     for row in db.execute("""SELECT jobs.key,jobs.lecture,jobs.packet,calls.model,calls.seconds,
-            calls.usage,calls.stage FROM jobs JOIN calls ON jobs.key=calls.job
+            calls.usage,calls.stage,calls.status FROM jobs JOIN calls ON jobs.key=calls.job
             WHERE jobs.active=1 AND jobs.status IN ('validated','approved','needs_review')
             AND calls.stage IN ('translate','review')
-            AND calls.status='ok' ORDER BY calls.id"""):
+            AND calls.status IN ('ok','reused') ORDER BY calls.id"""):
         groups[row["key"]].append(row)
-    groups = {k: v for k, v in groups.items() if v[0]["stage"] == "translate"}
     if not groups:
         return {"packets": total, "sample": 0, "note": "Run a representative pilot to estimate."}
     scale = total / len(groups)
+    calls = [c for v in groups.values() for c in v]
+    initial = [v[0] for v in groups.values() if v[0]["stage"] == "translate"]
+    fresh = [c for c in calls if c["status"] == "ok"]
     return {
         "packets": total,
         "sample": len(groups),
         "sample_cues": sum(len(json.loads(v[0]["packet"])["cues"]) for v in groups.values()),
         "lectures": sorted({v[0]["lecture"] for v in groups.values()}),
-        "initial_only": summarize([v[0] for v in groups.values()], scale, usd_per_point),
-        "through_review": summarize([c for v in groups.values() for c in v], scale, usd_per_point),
-        "basis": "Mean successful pilot calls × packets. API and overage equivalents only. Excludes human review, quota waits, failed attempts and term discovery. Weekly points require a user estimate.",
+        "initial_only": summarize(initial, scale, usd_per_point),
+        "through_review": summarize(calls, scale, usd_per_point),
+        "reused_calls": len(calls) - len(fresh),
+        "new_calls_only": summarize(fresh, scale, usd_per_point),
+        "basis": "Mean pilot calls × packets. New calls exclude local reuse. API and overage equivalents only. Excludes human review, quota waits, failed attempts and term discovery. Weekly points require a user estimate.",
     }

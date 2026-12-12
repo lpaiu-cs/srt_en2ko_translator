@@ -77,6 +77,43 @@ class ProjectTest(unittest.TestCase):
     def edit(self):
         return {"key": self.row()["key"], "checksum": self.row()["checksum"], "draft": self.draft}
 
+    def test_nested_forms_keep_source_order_after_korean_reordering(self):
+        a, b = self.packet["mentions"]
+        self.draft["cues"][0]["ko"] = "편향 보정으로 추정의 편향을 고칩니다."
+        self.draft["cues"][1]["ko"] = "결과를 봅시다."
+        self.draft["terms"] = [label(a, "data", "편향"), label(b, "adam", "편향 보정", 2)]
+        wrapped, links, issues = workflow.check(self.packet, self.draft, store.configuration())
+        self.assertFalse(issues)
+        self.assertEqual([l["id"] for l in links], [a["id"], b["id"]])
+        self.assertEqual(links[1]["span"], [0, 5])
+        self.assertEqual(links[0]["span"][0], wrapped[0].text.rindex("편향"))
+
+    def test_repeated_number_is_a_review_note_not_a_hard_failure(self):
+        cues = [line(2, "32 filters."), line(4, "32 channels.")]
+        packet = {**self.packet, "cues": [vars(c) for c in cues], "mentions": []}
+        single = [line(2, "필터와 채널은"), line(4, "각각 32개입니다.")]
+        both = [line(2, "필터 32개와"), line(4, "채널 32개입니다.")]
+        self.assertFalse(review.number_notes(packet["cues"], both))
+        for output in (single, [both[0], line(4, "채널입니다.")]):
+            self.assertIn("32", review.number_notes(packet["cues"], output)[0])
+        draft = {"cues": [{"id": c.index, "ko": c.text} for c in single], "terms": []}
+        self.assertFalse(workflow.check(packet, draft, store.configuration())[2])
+
+    def test_reindexed_reviewer_counts_reused_draft_once(self):
+        self.run_job(self.draft, self.clean)
+        self.options["review_model"] = "gpt-6.3-astra"
+        self.index()
+        with self.assertRaises(codex.Paused):
+            self.run_job()
+        self.run_job(self.clean)
+        result = estimate.estimate(self.db)
+        self.assertEqual(result["sample"], 1)
+        self.assertEqual(result["reused_calls"], 1)
+        self.assertEqual(result["through_review"]["sample_calls"], 2)
+        self.assertEqual(result["new_calls_only"]["sample_calls"], 1)
+        self.assertEqual(result["initial_only"]["sample_input"], 200)
+        self.assertEqual(self.provider.request.call_count, 3)
+
     def test_context_senses_and_verified_release(self):
         self.assertEqual(self.run_job(self.draft, self.clean), "validated")
         result = review.report(self.db, self.work)

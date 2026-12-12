@@ -94,6 +94,7 @@ function show(){
  const {j,hits}=list[page],card=el('article','');
  card.append(el('h2',j.lecture+'강 · #'+j.cues[0].index+' – #'+j.cues.at(-1).index+' · '+labels[j.state]));
  for(const problem of j.issues)card.append(el('p','#'+problem.id+' '+problem.reason,'issue'));
+ for(const note of j.notes)card.append(el('p','검토 참고 · '+note,'muted'));
  const visible=new Set(hits);
  for(const i of hits){
    visible.add(i-1);visible.add(i+1);

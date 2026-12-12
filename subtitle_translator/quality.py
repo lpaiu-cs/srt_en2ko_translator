@@ -192,18 +192,12 @@ def _normalize_numeric_token(token: str) -> str:
     return token.strip(" \t\r\n.,!?;:'\"-–—")
 
 
+def numeric_tokens(text: str) -> List[str]:
+    return [_normalize_numeric_token(token) for token in _NUMERIC_TOKEN_RE.findall(text)]
+
+
 def _numeric_anchor_reasons(source_text: str, output_text: str) -> List[str]:
-    source_tokens = {
-        normalized
-        for normalized in (_normalize_numeric_token(token) for token in _NUMERIC_TOKEN_RE.findall(source_text))
-        if normalized
-    }
-    output_tokens = {
-        normalized
-        for normalized in (_normalize_numeric_token(token) for token in _NUMERIC_TOKEN_RE.findall(output_text))
-        if normalized
-    }
-    if source_tokens and not source_tokens.issubset(output_tokens):
+    if not set(numeric_tokens(source_text)).issubset(numeric_tokens(output_text)):
         return ["numeric_anchor_loss"]
     return []
 

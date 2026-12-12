@@ -215,7 +215,7 @@ def execute(args):
                 "packets": len(rows),
                 "states": dict(Counter(r["status"] for r in rows)),
                 "cues": sum(m["count"] for m in setting(db, "manifest")),
-                "calls": db.execute("SELECT count(*) FROM calls").fetchone()[0],
+                "calls": db.execute("SELECT count(*) FROM calls WHERE status!='reused'").fetchone()[0],
             }
         if op == "audit":
             return audit(
