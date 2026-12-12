@@ -34,7 +34,7 @@ def subscription(*, reserve=15, models=False):
     """Ask the local CLI for its account and usage. Never read auth.json."""
     if not 1 <= reserve <= 99:
         raise ValueError("reserve must be between 1 and 99")
-    with tempfile.TemporaryDirectory() as cwd:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as cwd:
         try:
             p = subprocess.Popen(
                 ["codex", "app-server", "--stdio"],
@@ -161,7 +161,7 @@ class Codex:
         if effort not in self.models[model]:
             raise Paused(f"Unsupported reasoning effort for {model}: {effort}")
         self.last = {"remaining_before": quota["remaining"], "effort": effort}
-        with tempfile.TemporaryDirectory() as cwd:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as cwd:
             path = Path(cwd) / "schema.json"
             path.write_text(json.dumps(schema), encoding="utf-8")
             cmd = [
@@ -194,6 +194,7 @@ class Codex:
                 result = subprocess.run(
                     cmd + ["-"],
                     input=prompt,
+                    check=False,
                     cwd=cwd,
                     text=True,
                     encoding="utf-8",

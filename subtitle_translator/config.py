@@ -34,9 +34,6 @@ def load_dotenv(path: Path) -> None:
             os.environ.setdefault(key, _strip_matching_quotes(value.strip()))
 
 
-load_dotenv(PROJECT_ROOT / ".env")
-
-
 def _env_flag(name: str, default: bool) -> bool:
     raw = os.getenv(name)
     if raw is None:
@@ -153,6 +150,37 @@ def _resolve_context_window_flag() -> bool:
 
 
 @dataclass
+class SubtitleSettings:
+    use_context_window: bool
+    block_min_cues: int
+    block_max_cues: int
+    block_max_duration_ms: int
+    block_max_source_chars: int
+    block_max_gap_ms: int
+    max_chars_per_line: int
+    max_lines_per_cue: int
+    max_cps: float
+    wrap_policy: str
+
+
+def subtitle_settings() -> SubtitleSettings:
+    block_min_cues = max(1, _env_int("SRT_BLOCK_MIN_CUES", 2))
+    block_max_cues = max(block_min_cues, _env_int("SRT_BLOCK_MAX_CUES", 4))
+    return SubtitleSettings(
+        use_context_window=_resolve_context_window_flag(),
+        block_min_cues=block_min_cues,
+        block_max_cues=block_max_cues,
+        block_max_duration_ms=max(1000, _env_int("SRT_BLOCK_MAX_DURATION_MS", 6500)),
+        block_max_source_chars=max(40, _env_int("SRT_BLOCK_MAX_SOURCE_CHARS", 160)),
+        block_max_gap_ms=max(0, _env_int("SRT_BLOCK_MAX_GAP_MS", 800)),
+        max_chars_per_line=max(8, _env_int("SRT_MAX_CHARS_PER_LINE", 28)),
+        max_lines_per_cue=max(1, _env_int("SRT_MAX_LINES_PER_CUE", 2)),
+        max_cps=max(1.0, _env_float("SRT_MAX_CPS", 18.0)),
+        wrap_policy=(os.getenv("SRT_WRAP_POLICY", "baseline").strip() or "baseline"),
+    )
+
+
+@dataclass
 class RuntimeConfig:
     openai_api_key: str
     phase1_model: str
@@ -192,6 +220,7 @@ class RuntimeConfig:
 
 
 def load_runtime_config(glossary_log_path: Optional[str] = None) -> RuntimeConfig:
+    load_dotenv(PROJECT_ROOT / ".env")
     env_glossary_path = os.getenv("SRT_GLOSSARY_LOG_PATH", "translation_artifacts/glossary.jsonl").strip()
     resolved_glossary = glossary_log_path if glossary_log_path is not None else env_glossary_path
     glossary_path = Path(resolved_glossary).expanduser() if resolved_glossary else None
@@ -215,8 +244,6 @@ def load_runtime_config(glossary_log_path: Optional[str] = None) -> RuntimeConfi
         )
         if term
     ]
-    block_min_cues = max(1, _env_int("SRT_BLOCK_MIN_CUES", 2))
-    block_max_cues = max(block_min_cues, _env_int("SRT_BLOCK_MAX_CUES", 4))
     return RuntimeConfig(
         openai_api_key=os.getenv("OPENAI_API_KEY", "").strip(),
         phase1_model=_resolve_phase1_model(),
@@ -227,7 +254,6 @@ def load_runtime_config(glossary_log_path: Optional[str] = None) -> RuntimeConfi
         phase1_prompt_profile=(os.getenv("SRT_PHASE1_PROMPT_PROFILE", "fragment_preserving_v2").strip() or "fragment_preserving_v2"),
         translation_context=os.getenv("SRT_TRANSLATION_CONTEXT", "").strip(),
         translation_style=os.getenv("SRT_TRANSLATION_STYLE", "").strip(),
-        use_context_window=_resolve_context_window_flag(),
         repair_enabled=_env_flag("SRT_ENABLE_REPAIR", True),
         glossary_log_path=glossary_path,
         metrics_log_path=metrics_path,
@@ -239,15 +265,7 @@ def load_runtime_config(glossary_log_path: Optional[str] = None) -> RuntimeConfi
         phase1_max_retries=max(1, _env_int("SRT_PHASE1_MAX_RETRIES", 2)),
         phase2_max_repairs=max(1, _env_int("SRT_PHASE2_MAX_REPAIRS", 1)),
         max_split_depth=max(0, _env_int("SRT_MAX_SPLIT_DEPTH", 4)),
-        block_min_cues=block_min_cues,
-        block_max_cues=block_max_cues,
-        block_max_duration_ms=max(1000, _env_int("SRT_BLOCK_MAX_DURATION_MS", 6500)),
-        block_max_source_chars=max(40, _env_int("SRT_BLOCK_MAX_SOURCE_CHARS", 160)),
-        block_max_gap_ms=max(0, _env_int("SRT_BLOCK_MAX_GAP_MS", 800)),
-        max_chars_per_line=max(8, _env_int("SRT_MAX_CHARS_PER_LINE", 28)),
-        max_lines_per_cue=max(1, _env_int("SRT_MAX_LINES_PER_CUE", 2)),
-        max_cps=max(1.0, _env_float("SRT_MAX_CPS", 18.0)),
-        wrap_policy=(os.getenv("SRT_WRAP_POLICY", "baseline").strip() or "baseline"),
+        **vars(subtitle_settings()),
         allowed_english_terms=allowed_english_terms,
         approved_english_terms_path=approved_english_terms_path,
         english_fallback_map_path=english_fallback_map_path,

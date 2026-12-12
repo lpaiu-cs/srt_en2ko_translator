@@ -19,13 +19,14 @@ article,details{background:white;border:1px solid #dce3dd;border-radius:12px;pad
 summary{cursor:pointer} textarea{width:100%;font:14px/1.7 monospace;white-space:pre}
 @media(max-width:670px){body{padding:16px} .cue{grid-template-columns:1fr;gap:4px} label{width:100%}}
 </style>
-<header><small>CS231n · EN → KO</small>
+<header><small>자막 작업 관리 · EN → KO</small>
 <h1>강의 자막 검수</h1>
 <div id="overview" class="muted"></div></header>
 <div class="row">
-<label class="grow">원문 · 번역문 · 용어 검색<input type="search" id="q" placeholder="bias, 편향, 클래스…"></label>
+<label class="grow">원문 · 번역문 · 후보 · 용어 검색<input type="search" id="q" placeholder="bias, 편향, 클래스…"></label>
 <label>강의<select id="lecture"><option value="">전체 강의</option></select></label>
 <label>상태<select id="state"><option value="">전체 상태</option></select></label>
+<label>수정 이력<select id="changes"><option value="">모든 묶음</option><option value="any">수정 후보 있음</option><option value="rejected">기각된 후보</option><option value="changed">초안과 다름</option><option value="boundary">경계 반복 후보</option><option value="source">원문 확인</option></select></label>
 <label>개념<select id="sense"><option value="">전체 개념</option></select></label>
 </div>
 <details><summary>개념별 실제 표기와 사용 횟수</summary><div class="row" id="variants"></div></details>
@@ -50,7 +51,45 @@ for(const [key,form,count] of data.counts){
  $('variants').append(b);
 }
 $('overview').textContent='번역한 묶음 '+data.jobs.length+' / '+data.packets+' · 검수 필요 '+data.jobs.filter(j=>j.state==='needs_review').length+'개 · 용례 '+data.counts.reduce((s,r)=>s+r[2],0)+' / '+data.total+'건';
-$('overview').append(el('div',data.options.model+' ('+(data.options.effort||'low')+') → '+data.options.review_model+' ('+(data.options.review_effort||'low')+') · 용어집 '+data.version.slice(0,10),'muted'));
+const opts=data.options;
+const reviewers=[opts.review_model,opts.second_review].filter(Boolean);
+$('overview').append(el('div','초안 '+opts.model+' · 검수 '+reviewers.join(' / ')+' · 수정 '+(opts.repair_model||(data.legacy?opts.review_model:opts.model))+' · 경계 반복 후보 '+data.boundaries+'곳','muted'));
+if(data.legacy)$('overview').append(el('p','이전 실행 기록입니다. 보관된 초안과 당시 결과를 비교할 수 있습니다.','issue'));
+const decision={accepted:'자동 채택',rejected:'기각',abstained:'변경 없음',pending:'재검수 대기'};
+function problemText(i){
+ return '#'+i.id+' '+(i.model||'')+(i.kind==='source'?' · 원문 확인':'')+' '+i.reason;
+}
+function matches(j){
+ switch($('changes').value){
+  case 'any':return j.proposals.length;
+  case 'rejected':return j.proposals.some(p=>p.decision==='rejected');
+  case 'changed':return j.initial;
+  case 'boundary':return j.notes.some(n=>n.startsWith('경계 반복'));
+  case 'source':return j.issues.some(i=>i.kind==='source')||j.proposals.some(p=>p.faults?.some(i=>i.kind==='source'));
+  default:return true;
+ }
+}
+function compare(j,card){
+ const initial=j.initial||j.draft;
+ for(const p of j.proposals){
+  const d=el('details','');
+  d.open=p.decision==='rejected'||p.decision==='pending';
+  d.append(el('summary','수정 후보 '+p.attempt+' · '+decision[p.decision]+' · 자막 '+p.patch.cues.length+'개 · 용례 '+p.patch.terms.length+'개'));
+  for(const i of p.initial_issues)d.append(el('p','첫 검수 · '+problemText(i),'muted'));
+  for(const c of p.patch.cues){
+   const row=el('div','','cue');
+   row.append(el('small','#'+c.id),el('div','초안\n'+initial.cues.find(x=>x.id===c.id).ko),el('div','후보\n'+c.ko));
+   d.append(row);
+  }
+  for(const t of p.patch.terms){
+   const old=initial.terms.find(x=>x.id===t.id);
+   const desc=x=>x.sense+' · '+x.form+' (#'+x.target+') · '+x.evidence;
+   d.append(el('p',t.id+' · '+desc(old)+' → '+desc(t),'occ'));
+  }
+  for(const i of p.faults||[])d.append(el('p','재검사 · '+problemText(i),'issue'));
+  card.append(d);
+ }
+}
 function draftEditor(job,article){
  const d=el('details',''), text=el('textarea',''), notice=el('p',''), reason=el('input','');
  reason.placeholder='수정 또는 승인 사유';reason.setAttribute('aria-label',reason.placeholder);
@@ -71,18 +110,41 @@ function draftEditor(job,article){
    }catch(e){notice.textContent='JSON 형식을 확인하세요.'}
  };
  d.append(el('summary','번역 수정 및 승인'),el('p','ko는 자막 본문, sense는 의미, target은 번역된 자막 번호, form은 실제 표기, evidence는 원문 근거입니다. 수정 시 모든 자막과 용례 ID를 유지하세요.','muted'),text,button,notice);
+ const choices=el('div','','row');
+ function offer(label,value){
+   const load=el('button',label);
+   load.onclick=()=>{
+     if(stored.has(job.key)&&!confirm('편집 중인 내용을 선택한 문장으로 바꿀까요?'))return;
+     text.value=JSON.stringify(value,null,2);text.oninput();
+     notice.textContent='편집란에 불러왔습니다. 내용을 확인하고 승인안에 포함하세요.';
+   };
+   choices.append(load);
+ }
+ if(job.initial)offer('처음 초안 불러오기',job.initial);
+ for(const p of job.proposals){
+   if(!['rejected','pending'].includes(p.decision))continue;
+   const value={};
+   for(const k of ['cues','terms']){
+     value[k]=(job.initial||job.draft)[k].map(v=>p.patch[k].find(x=>x.id===v.id)||v);
+   }
+   offer('후보 '+p.attempt+' 불러오기',value);
+ }
+ if(choices.children.length){
+   offer('현재 선택본 불러오기',job.draft);
+   d.insertBefore(choices,text);
+ }
  d.insertBefore(reason,button);article.append(d);
 }
 function count(){$('save').disabled=!edits.size;$('save').textContent='승인안 내보내기 ('+edits.size+')'}
 function show(){
  const q=$('q').value.trim().toLowerCase(),sense=$('sense').value;
- const list=data.jobs.filter(j=>(!$('lecture').value||j.lecture===Number($('lecture').value))&&(!$('state').value||j.state===$('state').value))
+ const list=data.jobs.filter(matches).filter(j=>(!$('lecture').value||j.lecture===Number($('lecture').value))&&(!$('state').value||j.state===$('state').value))
  .map(j=>{
    const hits=new Set();
    j.cues.forEach((c,k)=>{
      const terms=j.links.filter(t=>t.start===c.index);
      if(sense&&!terms.some(t=>t.concept===sense))return;
-     if(q&&![c.text,j.draft.cues[k].ko,...terms.flatMap(t=>[t.concept,t.form,t.surface])].join(' ').toLowerCase().includes(q))return;
+     if(q&&![c.text,j.draft.cues[k].ko,j.initial?.cues[k].ko,...j.proposals.map(p=>p.patch.cues.find(t=>t.id===c.index)?.ko),...terms.flatMap(t=>[t.concept,t.form,t.surface])].join(' ').toLowerCase().includes(q))return;
      hits.add(k);
    });
    return {j,hits}
@@ -93,7 +155,8 @@ function show(){
  if(!list.length)return;
  const {j,hits}=list[page],card=el('article','');
  card.append(el('h2',j.lecture+'강 · #'+j.cues[0].index+' – #'+j.cues.at(-1).index+' · '+labels[j.state]));
- for(const problem of j.issues)card.append(el('p','#'+problem.id+' '+problem.reason,'issue'));
+ for(const problem of j.issues)card.append(el('p',problemText(problem),'issue'));
+ compare(j,card);
  for(const note of j.notes)card.append(el('p','검토 참고 · '+note,'muted'));
  const visible=new Set(hits);
  for(const i of hits){
@@ -104,6 +167,9 @@ function show(){
    if(!visible.has(i))return;
    const row=el('div','','cue'+(hits.has(i)?'':' muted'));
    row.append(el('small','#'+c.index+'\n'+c.start.slice(0,8)),el('div',c.text),el('div',j.rendered[i]));
+   if(j.initial&&j.initial.cues[i].ko!==j.draft.cues[i].ko){
+     row.lastChild.prepend(el('div','초안 · '+j.initial.cues[i].ko,'muted'),el('small','현재 선택'));
+   }
    card.append(row);
    for(const t of j.links.filter(t=>t.start===c.index)){
      const rule=data.terms[t.term]?.senses[t.sense];
@@ -113,10 +179,11 @@ function show(){
      card.append(part);
    }
  });
- draftEditor(j,card);$('content').append(card)
+ if(!data.legacy)draftEditor(j,card);
+ $('content').append(card)
 }
 function reset(){page=0;show()}
-for(const k of ['q','lecture','state','sense'])$(k).oninput=reset;
+for(const k of ['q','lecture','state','sense','changes'])$(k).oninput=reset;
 $('next').onclick=()=>{page++;show()};$('prev').onclick=()=>{page--;show()};
 $('save').onclick=()=>{
  const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify([...edits.values()],null,2)],{type:'application/json'}));

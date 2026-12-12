@@ -94,7 +94,14 @@ def audit(db, reference=None):
 def verify_release(path):
     root = Path(path)
     manifest = json.loads((root / "complete.json").read_text(encoding="utf-8"))
-    if root.name != manifest["revision"][:16] or not manifest["files"]:
+    if (
+        not isinstance(manifest, dict)
+        or not isinstance(manifest.get("revision"), str)
+        or len(manifest["revision"]) != 64
+        or root.name != manifest["revision"][:16]
+        or not isinstance(manifest.get("files"), dict)
+        or not manifest["files"]
+    ):
         raise ValueError("Invalid release manifest")
     files = {p.name for p in root.glob("*.srt")}
     if files != set(manifest["files"]):

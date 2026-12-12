@@ -8,6 +8,7 @@ import re
 from bisect import bisect_right
 from collections import Counter, defaultdict
 from dataclasses import asdict
+from itertools import pairwise
 from pathlib import Path
 
 from ..blocks import build_translation_blocks
@@ -43,7 +44,9 @@ def lexicon(terms):
             if (
                 not isinstance(variants, list)
                 or not variants
-                or not all(isinstance(v, str) and v.strip() for v in [*variants, spec.get("definition")])
+                or not all(
+                    isinstance(v, str) and v.strip() for v in [*variants, spec.get("definition")]
+                )
             ):
                 raise ValueError(f"Missing targets or definition: {key}.{name}")
         for form in forms:
@@ -66,7 +69,9 @@ def occurrences(cues, names):
         starts.append(offset)
         text.append(cue.text)
         offset += len(cue.text) + 1
-    patterns = [r"\s+".join(map(re.escape, s.split())) for s in sorted(names, key=len, reverse=True)]
+    patterns = [
+        r"\s+".join(map(re.escape, s.split())) for s in sorted(names, key=len, reverse=True)
+    ]
     match = re.compile(r"(?<!\w)(?:" + "|".join(patterns) + r")(?!\w)", re.I)
     result = []
     for m in match.finditer(" ".join(text)):
@@ -131,8 +136,16 @@ def candidates(lectures, names, limit=150):
     ]
 
 
+def source_files(root):
+    root = Path(root)
+    paths = [root] if root.is_file() else root.glob("*.srt")
+    return sorted(
+        p for p in paths if p.suffix.lower() == ".srt" and not p.name.lower().endswith(".ko.srt")
+    )
+
+
 def load_sources(root):
-    files = sorted(p for p in Path(root).glob("*.srt") if not p.name.lower().endswith(".ko.srt"))
+    files = source_files(root)
     if not files:
         raise ValueError("No English .srt files")
     lectures = []
@@ -149,15 +162,35 @@ def load_sources(root):
         if (
             not cues
             or any(
-                c.index <= 0 or not c.text.strip() or ts_to_ms(c.end) <= ts_to_ms(c.start) for c in cues
+                c.index <= 0 or not c.text.strip() or ts_to_ms(c.end) <= ts_to_ms(c.start)
+                for c in cues
             )
-            or any(a.index >= b.index or a.start > b.start for a, b in zip(cues, cues[1:]))
+            or any(a.index >= b.index or a.start > b.start for a, b in pairwise(cues))
         ):
             raise ValueError(f"Empty, unordered or invalid source cues: {path.name}")
         lectures.append((number, path, cues))
     if len({n for n, _, _ in lectures}) != len(files):
         raise ValueError("Duplicate lecture numbers. Use distinct 'Lecture N' names.")
     return sorted(lectures)
+
+
+def aligned_subtitles(path, entry, sources):
+    """Never pair captions by array position until their exact identities match."""
+    path = Path(path)
+    if path.is_dir():
+        path = path / (Path(entry["file"]).stem + ".ko.srt")
+    try:
+        cues = read_srt(path)
+    except IndexError as exc:
+        raise ValueError("Truncated comparison SRT: " + path.name) from exc
+    if len(sources) != len(cues):
+        raise ValueError(f"{path.name}: expected {len(sources)} cues, found {len(cues)}")
+    for src, dest in zip(sources, cues, strict=True):
+        if (src["index"], src["start"], src["end"]) != (dest.index, dest.start, dest.end):
+            raise ValueError(f"{path.name}: ID or timing mismatch at #{src['index']}")
+        if not dest.text.strip():
+            raise ValueError(f"{path.name}: empty cue #{dest.index}")
+    return {c.index: c.text for c in cues}
 
 
 def packets(number, path, cues, terms, names, config, size):

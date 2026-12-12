@@ -1,8 +1,9 @@
+from importlib import import_module
+
 from .config import RuntimeConfig, load_runtime_config, positive_int
 from .blocks import hydrate_translation_block
 from .glossary import GlossaryStore
 from .metrics import TranslationMetrics, append_metrics_log
-from .openai_batch import OpenAIBatchClient
 from .models import (
     Cue,
     EmittedCue,
@@ -15,10 +16,8 @@ from .models import (
     TranslationBlock,
     TranslationRequest,
 )
-from .pipeline import create_glossary_store, translate_srt
 from .quality import post_wrap_gate, pre_wrap_gate, validate_phase_structure
 from .srt_io import read_srt, write_srt
-from .translators import BaseTranslator, OpenAIChatTranslator, build_translator
 
 __all__ = [
     "BaseTranslator",
@@ -50,3 +49,22 @@ __all__ = [
     "validate_phase_structure",
     "write_srt",
 ]
+
+# Subscription projects use only the standard library. Load API dependencies
+# on demand while preserving existing imports from subtitle_translator.
+_OPTIONAL = {
+    "BaseTranslator": "translators",
+    "OpenAIChatTranslator": "translators",
+    "build_translator": "translators",
+    "OpenAIBatchClient": "openai_batch",
+    "create_glossary_store": "pipeline",
+    "translate_srt": "pipeline",
+}
+
+
+def __getattr__(name):
+    if name not in _OPTIONAL:
+        raise AttributeError(name)
+    value = getattr(import_module(f".{_OPTIONAL[name]}", __name__), name)
+    globals()[name] = value
+    return value

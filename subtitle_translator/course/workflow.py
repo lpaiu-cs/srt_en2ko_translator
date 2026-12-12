@@ -5,22 +5,24 @@ from __future__ import annotations
 import json
 import re
 import tempfile
-import time
+from contextlib import nullcontext
+from itertools import zip_longest
 from pathlib import Path
 
-from ..models import Cue, EmittedCue, TranslationBlock
-from ..pipeline import _wrap_cue_with_local_rewrap
-from ..quality import post_wrap_gate, pre_wrap_gate
+from ..models import Cue
+from ..render import wrap_cue
 from ..splitting import ts_to_ms
 from ..srt_io import read_srt, write_srt
 from ..text import normalize_text
-from . import contract
-from .catalog import digest, encode
+from . import agy, contract, repair
+from .catalog import digest, encode, source_files
 from .codex import BadReply, Paused
+from .requests_log import Requests, is_agent, validate_json
 from .store import (
     active,
     atomic_write,
     configuration,
+    imported_cues,
     limits,
     log,
     save,
@@ -29,42 +31,41 @@ from .store import (
 )
 
 VERSION = digest(
-    [2, contract.COMMON, contract.GUIDE, contract.CHECK, contract.TRANSLATE, contract.REVIEW]
+    [
+        3,
+        contract.TRANSLATE,
+        contract.REVIEW,
+        contract.PATCH,
+        contract.DISCOVER,
+        [
+            contract.request_text(stage, {})
+            for stage in ("translate", "review", "repair", "rereview", "recheck", "discover")
+        ],
+    ]
 )
 FINISHED = {"validated", "approved"}
 
 
-def validate_json(obj, schema):
-    # The CLI enforces the schema too. Do not trust partially written replies,
-    # manual edits, or an older client silently ignoring the supplied schema.
-    expected = {"array": list, "object": dict, "integer": int, "string": str}[schema["type"]]
-    if type(obj) is not expected:
-        raise BadReply("Wrong response type")
-    if expected is dict:
-        if obj.keys() != schema["properties"].keys():
-            raise BadReply("Wrong response fields")
-        for key, subschema in schema["properties"].items():
-            validate_json(obj[key], subschema)
-    if expected is list:
-        for item in obj:
-            validate_json(item, schema["items"])
-
-
-def ordered(obj, schema):
-    """Replay exactly the same downstream prompt after SQLite sorts JSON keys."""
-    if isinstance(obj, dict):
-        return {k: ordered(obj[k], v) for k, v in schema["properties"].items()}
-    if isinstance(obj, list):
-        return [ordered(v, schema["items"]) for v in obj]
-    return obj
+def _check_order(field, label, expected, actual):
+    for i, (want, got) in enumerate(zip_longest(expected, actual)):
+        if want != got:
+            raise BadReply(
+                f"$.{field}[{i}]: {label} must match in order, expected "
+                f"{want if want is not None else '<end>'}, got {got if got is not None else '<end>'}"
+            )
 
 
 def structure(packet, draft):
     validate_json(draft, contract.TRANSLATE)
-    if [r["id"] for r in draft["cues"]] != [c["index"] for c in packet["cues"]]:
-        raise BadReply("Missing, reordered or duplicate cue ids")
-    if [r["id"] for r in draft["terms"]] != [m["id"] for m in packet["mentions"]]:
-        raise BadReply("Missing, reordered or duplicate occurrence ids")
+    _check_order(
+        "cues", "cue ids", (c["index"] for c in packet["cues"]), (r["id"] for r in draft["cues"])
+    )
+    _check_order(
+        "terms",
+        "occurrence ids",
+        (m["id"] for m in packet["mentions"]),
+        (r["id"] for r in draft["terms"]),
+    )
 
 
 def model_input(packet, cfg):
@@ -81,40 +82,37 @@ def model_input(packet, cfg):
     return info
 
 
+def rendered_cues(packet, draft, cfg):
+    return [
+        wrap_cue(Cue(**c), t["ko"], cfg, None)
+        for c, t in zip(packet["cues"], draft["cues"], strict=True)
+    ]
+
+
 def check(packet, draft, cfg):
     structure(packet, draft)
     cues = [Cue(**c) for c in packet["cues"]]
-    wrapped = [_wrap_cue_with_local_rewrap(c, t["ko"], cfg, None) for c, t in zip(cues, draft["cues"])]
+    wrapped = rendered_cues(packet, draft, cfg)
     pos = {c.index: i for i, c in enumerate(cues)}
     issues, links = [], []
 
     def flag(i, reason):
-        issues.append({"id": i, "reason": reason})
+        kind = "source" if reason.startswith("unknown_sense ") else "fix"
+        issues.append({"id": i, "reason": reason, "kind": kind})
 
-    for c, t in zip(cues, wrapped):
+    for c, t in zip(cues, wrapped, strict=True):
         if not t.text.strip():
             flag(c.index, "empty")
         elif normalize_text(t.text).casefold() == normalize_text(c.text).casefold() and re.search(
             r"[a-zA-Z]{2,}\s+[a-zA-Z]{2,}", t.text
         ):
             flag(c.index, "untranslated")
-        for reason in post_wrap_gate([t], cfg).repair_reasons:
-            flag(c.index, reason)
 
-    # Numeric/identifier anchors are checked over a small neighborhood, so a
-    # repeated number elsewhere in the lecture cannot mask an omission.
-    for i, c in enumerate(cues):
-        near = wrapped[max(0, i - 1) : i + 2]
-        evidence = " ".join(t.text for t in near)
-        gate = pre_wrap_gate(TranslationBlock([c]), [EmittedCue(c.index, evidence)], [], cfg)
-        for reason in gate.repair_reasons:
-            if reason in {"numeric_anchor_loss", "identifier_anchor_loss"}:
-                flag(c.index, reason)
     source = normalize_text(
         " ".join(packet["before"] + [c.text for c in cues] + packet["after"])
     ).casefold()
     aligned = []
-    for m, choice in zip(packet["mentions"], draft["terms"]):
+    for m, choice in zip(packet["mentions"], draft["terms"], strict=True):
         idx, target, sense = m["start"], choice["target"], choice["sense"]
         rule = packet["terms"][m["term"]].get(sense)
         form = normalize_text(choice["form"])
@@ -151,147 +149,233 @@ def check(packet, draft, cfg):
     return wrapped, links, issues
 
 
+def validate_review(reply, data):
+    ids = [c["id"] for c in data["cues"]]
+    _check_order("checked", "reviewed cue ids", ids, reply["checked"])
+    for pos, issue in enumerate(reply["issues"]):
+        if issue["id"] not in ids:
+            raise BadReply(f"$.issues[{pos}].id: cue {issue['id']} outside this packet")
+        if not issue["reason"].strip():
+            raise BadReply(f"$.issues[{pos}].reason: give a reason for cue {issue['id']}")
+
+
 class Runner:
-    def __init__(self, db, provider, budget):
-        self.db, self.provider, self.budget = db, provider, budget
+    def __init__(self, db, provider, budget, *, readonly=False):
+        self.db, self.readonly = db, readonly
         self.options = setting(db, "options")
         self.cfg = configuration()
         if self.options["version"] != VERSION or self.options["limits"] != limits(self.cfg):
             raise ValueError("Settings changed. Re-index before resuming.")
 
-    def call(self, key, stage, model, data, schema, validate):
-        prompt = contract.request_text(stage, data)
-        role = "effort" if stage == "translate" and "previous" not in data else "review_effort"
-        effort = self.options.get(role, "low")
-        fingerprint = digest([model, prompt, schema, VERSION] + ([] if effort == "low" else [effort]))
-        cached = self.db.execute(
-            """SELECT id, job, response, checksum FROM calls
-            WHERE fingerprint=? AND status='ok' ORDER BY id DESC LIMIT 1""",
-            (fingerprint,),
+        primary = self.options["model"]
+        for role in ("review_model", "second_review", "repair_model"):
+            if (
+                role in self.options
+                and not is_agent(self.options[role])
+                and (
+                    is_agent(primary)
+                    or (self.options[role] in agy.MODELS) != (primary in agy.MODELS)
+                )
+                and not self.options.get("cross_provider")
+            ):
+                raise ValueError("Explicit --cross-provider required for another provider")
+        self.requests = Requests(db, provider, self.options, budget, readonly=readonly)
+
+    @property
+    def budget(self):
+        return self.requests.budget
+
+    def _record(self, key, action, data):
+        if self.readonly:
+            return
+        if action == "candidate":
+            last = self.db.execute(
+                "SELECT data FROM revisions WHERE job=? AND action=? ORDER BY id DESC LIMIT 1",
+                (key, action),
+            ).fetchone()
+            if last and last["data"] == encode(data):
+                return
+        with nullcontext() if self.db.in_transaction else self.db:
+            log(self.db, action, "translator", data, key)
+
+    def _neighbors(self, row):
+        # Freeze the available first drafts on first review, including any
+        # missing side. Resuming a partial review must reproduce its prompt.
+        key = row["key"]
+        saved = self.db.execute(
+            "SELECT data FROM revisions WHERE job=? AND action='context' ORDER BY id LIMIT 1",
+            (key,),
         ).fetchone()
-        if cached:
-            reply = json.loads(cached["response"])
-            if digest([fingerprint, reply]) != cached["checksum"]:
-                raise ValueError("Corrupt cached response")
-            validate_json(reply, schema)
-            validate(reply)
-            if cached["job"] != key:
-                # A new job can share a draft with an older reviewer configuration.
-                # Keep its sample metrics once, without copying the response.
-                with self.db:
-                    self.db.execute(
-                        """INSERT INTO calls(job,stage,model,fingerprint,status,seconds,usage)
-                           SELECT ?,stage,model,fingerprint,'reused',seconds,usage FROM calls
-                           WHERE id=? AND NOT EXISTS (
-                               SELECT 1 FROM calls WHERE job=? AND fingerprint=? AND status='reused')""",
-                        (key, cached["id"], key, fingerprint),
-                    )
-            return ordered(reply, schema)
-        for attempt in range(2):
-            if self.budget <= 0:
-                raise Paused("Request budget reached. Resume with run.")
-            self.budget -= 1
-            start, status, reply = time.monotonic(), "interrupted", None
-            try:
-                reply = self.provider.request(model, prompt, schema, effort=effort)
-                validate_json(reply, schema)
-                validate(reply)
-                status = "ok"
-                return ordered(reply, schema)
-            except BadReply:
-                status = "malformed"
-                if attempt:
-                    raise
-            except Paused:
-                status = "paused"
-                raise
-            finally:
-                with self.db:
-                    self.db.execute(
-                        """INSERT INTO calls
-                        (job,stage,model,fingerprint,status,seconds,usage,response,checksum)
-                        VALUES (?,?,?,?,?,?,?,?,?)""",
-                        (
-                            key,
-                            stage,
-                            model,
-                            fingerprint,
-                            status,
-                            round(time.monotonic() - start, 3),
-                            encode(self.provider.last),
-                            encode(reply),
-                            digest([fingerprint, reply]),
-                        ),
-                    )
+        if saved:
+            return json.loads(saved["data"]), None
+        context = {}
+        for side, op, order in (("before", "<", "DESC"), ("after", ">", "ASC")):
+            peer = self.db.execute(
+                f"""SELECT key FROM jobs WHERE active=1 AND lecture=? AND first {op} ?
+                    ORDER BY first {order} LIMIT 1""",
+                (row["lecture"], row["first"]),
+            ).fetchone()
+            if not peer:
+                continue
+            first = self.db.execute(
+                "SELECT data FROM revisions WHERE job=? AND action='draft' ORDER BY id LIMIT 1",
+                (peer["key"],),
+            ).fetchone()
+            if first:
+                cues = json.loads(first["data"])["draft"]["cues"]
+                context[side + "_ko"] = cues[-3:] if side == "before" else cues[:3]
+        # SQLite sorts object keys. Keep the first request identical to replay.
+        context = json.loads(encode(context))
+        return context, lambda: self._record(key, "context", context)
+
+    def _opinions(self, key, stage, data, draft, *, on_use=None):
+        models = [self.options["review_model"]]
+        if self.options.get("second_review"):
+            models.append(self.options["second_review"])
+        replies = self.requests.batch(
+            key,
+            stage,
+            models,
+            {**data, "draft": draft},
+            contract.REVIEW,
+            lambda r: validate_review(r, data),
+            on_use=on_use,
+        )
+        return [
+            {**issue, "model": model}
+            for model, reply in zip(models, replies, strict=True)
+            for issue in reply["issues"]
+        ]
+
+    def _repair(self, key, packet, data, draft, issues):
+        if not self.options["repairs"]:
+            return draft, issues
+        plan = repair.plan(packet, draft, issues)
+        if not plan:
+            return draft, issues
+        held = [i for i in issues if i.get("kind") == "source"]
+        held_ids = {i["id"] for i in held}
+        unresolved = [i for i in issues if i["id"] in held_ids]
+        feedback = []
+        for attempt in range(self.options["repairs"]):
+            patch = self.requests.one(
+                key,
+                "repair",
+                self.options.get("repair_model", self.options["model"]),
+                {**data, **plan, "feedback": feedback},
+                contract.PATCH,
+                lambda p: repair.merge(plan, p),
+            )
+            candidate = repair.merge(plan, patch)
+            record = {
+                "source": digest(packet),
+                "patch": patch,
+                "initial_issues": issues,
+                "attempt": attempt + 1,
+                "candidate_hash": digest(candidate),
+            }
+            if candidate == draft:
+                self._record(key, "candidate", {**record, "decision": "abstained"})
+                break
+            _, _, faults = check(packet, candidate, self.cfg)
+            # A protected cue may keep its original validation errors, never new ones.
+            faults = [i for i in faults if i not in unresolved]
+            hard_failure = bool(faults)
+            if not faults:
+                self._record(key, "candidate", {**record, "decision": "pending"})
+                faults = self._opinions(key, "rereview", data, candidate)
+            # An existing source hold cannot be cleared by a model. It need not
+            # veto an independent fix on another cue, but it still blocks release.
+            feedback = (
+                faults
+                if hard_failure
+                else [i for i in faults if i["id"] not in held_ids or i["kind"] != "source"]
+            )
+            decision = "rejected" if feedback else "accepted"
+            self._record(key, "candidate", {**record, "decision": decision, "faults": faults})
+            if not feedback:
+                return candidate, unresolved
+            sources = [i for i in feedback if i["kind"] == "source"]
+            if sources:
+                # Reviewer doubts concern the English source. Invalid patch terms do not.
+                return draft, issues if hard_failure else issues + sources
+        return draft, issues
 
     def run_job(self, row, *, draft_only=False):
-        # A caller may still hold a pre-review snapshot when a draft was locked.
-        row = self.db.execute("SELECT * FROM jobs WHERE active=1 AND key=?", (row["key"],)).fetchone()
+        row = self.db.execute(
+            "SELECT * FROM jobs WHERE active=1 AND key=?", (row["key"],)
+        ).fetchone()
         if not row:
             raise ValueError("Job no longer current")
         packet, key = verified(row, self.options), row["key"]
-        if row["locked"] or row["status"] in FINISHED:
+        if row["locked"] or row["status"] in FINISHED | {"needs_review"}:
+            return row["status"]
+        if draft_only and row["draft"] not in (None, "null"):
             return row["status"]
         data = model_input(packet, self.cfg)
-        ids = [c["id"] for c in data["cues"]]
-
-        def validate_review(reply):
-            if reply["checked"] != ids or any(
-                r["id"] not in ids or not r["reason"].strip() for r in reply["issues"]
-            ):
-                raise BadReply("Incomplete independent review")
-
-        draft = None
-        issues = []
+        draft, issues = None, []
         try:
-            for attempt in range(1 + self.options["repairs"]):
-                request = data if draft is None else {**data, "previous": draft, "fix": issues}
-                draft = self.call(
-                    key,
-                    "translate",
-                    self.options["model"] if not attempt else self.options["review_model"],
-                    request,
-                    contract.TRANSLATE,
-                    lambda d: structure(packet, d),
-                )
-                _, _, issues = check(packet, draft, self.cfg)
-                # Save the draft before review; a pause replays validated calls from SQLite.
+            draft = self._draft(key, packet, data)
+            _, _, issues = check(packet, draft, self.cfg)
+            if not self.readonly and row["draft"] in (None, "null"):
                 save(self.db, key, "draft", draft, issues)
-                if draft_only:
-                    return "draft"
-                if not issues:
-                    review = self.call(
-                        key,
-                        "review",
-                        self.options["review_model"],
-                        {**data, "draft": draft},
-                        contract.REVIEW,
-                        validate_review,
-                    )
-                    issues = review["issues"]
-                if not issues or any(i["reason"].startswith("unknown_sense ") for i in issues):
-                    break
+            if draft_only:
+                return "draft"
+            context, freeze = self._neighbors(row)
+            data.update(context)
+            if not any(i["reason"] == "empty" for i in issues):
+                issues.extend(self._opinions(key, "review", data, draft, on_use=freeze))
+            if issues:
+                draft, issues = self._repair(key, packet, data, draft, issues)
             state = "needs_review" if issues else "validated"
         except (Paused, BadReply, KeyboardInterrupt) as exc:
+            if self.readonly:
+                raise
             state = "failed" if isinstance(exc, BadReply) else "paused"
             save(
                 self.db,
                 key,
                 state,
                 draft,
-                issues + [{"id": ids[0], "reason": str(exc) or "Interrupted"}],
+                issues + [{"id": data["cues"][0]["id"], "reason": str(exc) or "Interrupted"}],
             )
             raise
-        save(self.db, key, state, draft, issues)
+        if not self.readonly:
+            save(self.db, key, state, draft, issues)
         return state
+
+    def _draft(self, key, packet, data):
+        model = self.options["model"]
+        imported = imported_cues(self.db, key) if is_agent(model) else None
+        if imported is None:
+            return self.requests.one(
+                key, "translate", model, data, contract.TRANSLATE, lambda d: structure(packet, d)
+            )
+        # Do not synthesize term choices or retranslate a supplied Korean SRT.
+        labels = {"terms": []}
+        if packet["mentions"]:
+            labels = self.requests.one(
+                key,
+                "align",
+                model,
+                {**data, "translation": imported},
+                contract.ALIGN,
+                lambda d: structure(packet, {"cues": imported, **d}),
+            )
+        return {"cues": imported, **labels}
 
     def discover(self, count):
         top = setting(self.db, "candidates")[:count]
         data = {"candidates": top, "lectures": [i["file"] for i in setting(self.db, "manifest")]}
         by_term = {c["term"]: c["examples"] for c in top}
 
-        response = self.call(
-            "catalog", "discover", self.options["review_model"], data, contract.DISCOVER, lambda _: None
+        response = self.requests.one(
+            "catalog",
+            "discover",
+            self.options["review_model"],
+            data,
+            contract.DISCOVER,
+            lambda _: None,
         )
         result = {"proposals": [], "unverified": []}
         for item in response["proposals"]:
@@ -315,7 +399,9 @@ class Runner:
         if row["status"] not in {"validated", "needs_review"} or row["locked"]:
             raise ValueError("Choose a completed, unlocked draft")
         data = model_input(packet, self.cfg)
-        context = [c for r in active(self.db, row["lecture"]) for c in verified(r, self.options)["cues"]]
+        context = [
+            c for r in active(self.db, row["lecture"]) for c in verified(r, self.options)["cues"]
+        ]
         lo = next(i for i, c in enumerate(context) if c["index"] == row["first"])
         hi = lo + len(packet["cues"])
         draft = json.loads(row["draft"])
@@ -324,16 +410,13 @@ class Runner:
             after=[c["text"] for c in context[hi : hi + 12]],
             draft=draft,
         )
-        ids = [c["id"] for c in data["cues"]]
-
-        def validate(reply):
-            if reply["checked"] != ids or any(
-                r["id"] not in ids or not r["reason"].strip() for r in reply["issues"]
-            ):
-                raise BadReply("Incomplete second opinion")
-
-        reply = self.call(
-            row["key"], "recheck", self.options["review_model"], data, contract.REVIEW, validate
+        reply = self.requests.one(
+            row["key"],
+            "recheck",
+            self.options["review_model"],
+            data,
+            contract.REVIEW,
+            lambda r: validate_review(r, data),
         )
         issues = json.loads(row["faults"])
         extra = [i for i in reply["issues"] if i not in issues]
@@ -350,33 +433,68 @@ class Runner:
         return reply
 
 
-def publish(db, out, lecture=None):
+def checked_sources(db, lectures=None):
+    """Fail before spending calls or signing off on a superseded source."""
+    root = Path(setting(db, "source"))
+    expected = setting(db, "manifest")
+    sources = {p.name: p for p in source_files(root)}
+    if lectures is None and set(sources) != {item["file"] for item in expected}:
+        raise ValueError("Source files changed. Re-index first.")
+    checked = {}
+    for item in expected:
+        n = item["lecture"]
+        if lectures is not None and n not in lectures:
+            continue
+        if item["file"] not in sources:
+            raise ValueError("Missing source: " + item["file"])
+        src = sources[item["file"]]
+        try:
+            source = read_srt(src)
+        except IndexError as exc:
+            raise ValueError("Truncated source: " + src.name) from exc
+        if digest([vars(c) for c in source]) != item["hash"]:
+            raise ValueError("Changed source: " + src.name)
+        checked[n] = (src, source)
+    if lectures is not None and set(lectures) - checked.keys():
+        raise ValueError("Unknown lecture")
+    return checked
+
+
+def prepare_release(db, lecture=None, *, preview=False):
+    """Build the exact bytes used for both publication and offline completion checks."""
     options, cfg = setting(db, "options"), configuration()
     if options["version"] != VERSION or options["limits"] != limits(cfg):
         raise ValueError("Settings changed. Re-index before publishing.")
-    root = Path(setting(db, "source"))
-    expected = setting(db, "manifest")
-    if lecture is None and {
-        p.name for p in root.glob("*.srt") if not p.name.lower().endswith(".ko.srt")
-    } != {item["file"] for item in expected}:
-        raise ValueError("Source files changed. Re-index first.")
-    releases = []
-    for item in expected:
-        n = item["lecture"]
-        if lecture is not None and n != lecture:
-            continue
-        src = root / item["file"]
-        source = read_srt(src)
-        if digest([vars(c) for c in source]) != item["hash"]:
-            raise ValueError("Changed source: " + src.name)
+    releases, holds = [], []
+    sources = checked_sources(db, None if lecture is None else [lecture])
+    for n, (src, source) in sources.items():
         translated, keys = [], []
         for row in active(db, n):
             packet = verified(row, options)
-            if row["status"] not in FINISHED or json.loads(row["faults"]):
-                raise ValueError(f"Lecture {n} cue {row['first']} still {row['status']}")
+            unresolved = row["status"] not in FINISHED or json.loads(row["faults"])
+            if unresolved:
+                if not preview or row["draft"] in (None, "null"):
+                    raise ValueError(f"Lecture {n} cue {row['first']} still {row['status']}")
+                holds.append(
+                    {
+                        "lecture": n,
+                        "first": row["first"],
+                        "last": row["last"],
+                        "key": row["key"],
+                        "checksum": row["checksum"],
+                        "status": row["status"],
+                        "issues": json.loads(row["faults"]),
+                    }
+                )
             part, _, errors = check(packet, json.loads(row["draft"]), cfg)
-            if errors:
+            if errors and (
+                not preview
+                or not unresolved
+                or any(i["reason"] in ("empty", "untranslated") for i in errors)
+            ):
                 raise ValueError(f"Final check failed: {errors[:3]}")
+            if errors:
+                holds[-1]["validation"] = errors
             translated.extend(part)
             keys.append(row["checksum"])
         if [(c.index, c.start, c.end) for c in translated] != [
@@ -392,7 +510,20 @@ def publish(db, out, lecture=None):
         releases.append((n, keys, src.stem + ".ko.srt", data))
     if not releases:
         raise ValueError("No matching lecture")
-    version = digest([[n, keys] for n, keys, _, _ in releases])
+    version = digest([[n, keys, name, digest(data.hex())] for n, keys, name, data in releases])
+    return releases, holds, version
+
+
+def publish(db, out, lecture=None, *, preview=False):
+    releases, holds, version = prepare_release(db, lecture, preview=preview)
+    if preview:
+        path = Path(out) / "previews" / version[:16]
+        for _, _, name, data in releases:
+            atomic_write(path / name.replace(".ko.srt", ".review.ko.srt"), data)
+        atomic_write(
+            path / "review-only.json", encode({"revision": version, "holds": holds}).encode()
+        )
+        return path
     path = Path(out) / "releases" / version[:16]
     with db:
         for n, keys, name, data in releases:
@@ -400,12 +531,15 @@ def publish(db, out, lecture=None):
             atomic_write(file, data)
             db.execute(
                 "INSERT OR REPLACE INTO releases(lecture,hash,path) VALUES (?,?,?)",
-                (n, digest([keys, data.hex()]), str(file)),
+                (n, digest([keys, data.hex()]), str(file.resolve())),
             )
     atomic_write(
         path / "complete.json",
         encode(
-            {"revision": version, "files": {name: digest(data.hex()) for _, _, name, data in releases}}
+            {
+                "revision": version,
+                "files": {name: digest(data.hex()) for _, _, name, data in releases},
+            }
         ).encode(),
     )
     return path

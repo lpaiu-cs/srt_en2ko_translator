@@ -1,78 +1,68 @@
-# 🎬 영어 SRT -> 한국어 자막 번역기 (SRT Translator)
+# 구독형 모델과 에이전트를 위한 자막 작업 관리 도구
 
-자막의 원본 타이밍과 인덱스를 완벽하게 보존하면서 자연스러운 한국어로 번역해주는 도구입니다.
+영어 SRT를 한국어로 옮길 때 현재 대화의 에이전트가 직접 작업하거나 로그인된 Codex와 Antigravity CLI에 초안·검수·수정을 맡길 수 있습니다. 이 도구는 강의별 진행 상황, 검수 의견, 수정 전후 문장과 사용량을 로컬 SQLite에 기록합니다. 검수 중에 한쪽 서비스가 멈춰도 완료된 응답을 재사용할 수 있습니다.
 
-## 강좌 전체 번역과 구독 사용
+한두 문장을 옮길 때보다 같은 용어가 여러 강의에 걸쳐 나오거나, 수정이 원래 의미를 해치지 않았는지 다시 확인할 때 유용합니다. [CS231n 2025 한국어 자막](https://github.com/lpaiu-cs/cs231n_sp25_kor_sub)과 [18강 번역 과정 점검](docs/COURSE_AUDIT.md)에서 실제 사례를 볼 수 있습니다.
 
-CS231n처럼 강의 사이에 용어를 공유하려면 [강좌 모드 사용법](docs/COURSE.md)을 참고하세요.
-이 모드는 macOS와 Linux에서 로그인된 Codex 또는 Antigravity CLI를 사용합니다. Python 의존성을 설치한 뒤 API 키 설정 없이 시작할 수 있습니다.
+## 에이전트로 이어서 작업하기
 
-```bash
-python -m subtitle_translator.course init target/cs231n_sp25/eng --model gpt-6.3-astra --review-model gpt-6.1-terra
-python -m subtitle_translator.course quota
-python -m subtitle_translator.course run --lecture 1 --jobs 1 --calls 4 --reserve 30
-python -m subtitle_translator.course report
+Python 3.10 이상이면 별도 설치 없이 실행할 수 있습니다. 아래 예시는 `eng`의 영어 자막과 `kor`의 교정본을 새 작업 폴더에 연결합니다. `Lecture 1.srt`에 대응하는 파일은 `Lecture 1.ko.srt`입니다.
+
+```sh
+python -m subtitle_translator --work translation_artifacts/local init eng --model agent --no-terms
+python -m subtitle_translator --work translation_artifacts/local import-srt kor
+python -m subtitle_translator --work translation_artifacts/local --json next --brief
+python -m subtitle_translator --work translation_artifacts/local --json queue --kind boundary
+python -m subtitle_translator --work translation_artifacts/local --json inspect --lecture 1 --cue 63
 ```
 
-먼저 한 묶음을 번역한 뒤 `translation_artifacts/course/review.html`에서 뜻과 실제 표기를 비교하세요.
-구독 기본량을 넘으면 제공자 설정에 따라 보유 크레딧을 쓸 수 있습니다. 실행기는 호출 전 한도를 확인하며, 남길 비율은 `--reserve`로 정합니다.
-아래의 단일 파일 및 배치 번역 명령은 별도로 과금되는 기존 API 경로입니다.
+초안부터 시작하려면 `import-srt`를 건너뛰고 `next --draft-only`를 실행하세요. `next`는 한 묶음의 원문, 지시문, 응답 형식과 작업 ID를 반환합니다. `submit`으로 응답을 저장하고 다시 `next`를 읽으면 됩니다. 이 과정에서 도구가 외부 모델이나 하위 에이전트를 실행하지 않습니다. 가져온 교정본은 검수 전 상태로 보관합니다.
 
-## ✨ 주요 기능
-- **완벽한 타이밍 보존**: 원본 영어 자막의 싱크(큐 타이밍과 인덱스)를 그대로 유지합니다.
-- **문맥을 고려한 자연스러운 번역**: 문장을 단순히 1:1로 번역하지 않고, 자막의 길이와 구두점을 기준으로 적절한 단위(블록)를 나누어 번역합니다.
-- **고품질 자막 생성**: 가독성을 위해 초당 글자 수(CPS)와 줄 바꿈을 자동으로 최적화합니다.
-- **자동 오류 복구**: 번역이 어색하거나 자막 길이를 초과하는 경우, 해당 부분만 AI가 다시 번역하여 품질을 높입니다.
-- **용어집 지원**: 특정 고유명사나 전문 용어를 일관되게 번역할 수 있습니다.
-- **배치 처리**: 폴더 내의 여러 SRT 파일을 한 번에 일괄 번역할 수 있습니다.
+[에이전트 작업 안내](docs/AGENT.md)에 다른 저장소에서 실행하는 방법, 독립 검수, 오류 처리, 한 자막씩 판단을 기록하는 예시가 있습니다.
 
-## 🚀 시작하기
+## 구독 CLI로 한 묶음 시험하기
 
-### 1. 설치 및 준비
-Python 3.10 이상이 필요합니다. (CI 검증: 3.10, 3.12, 3.14)
+Windows, macOS, Linux에서 Python 3.10 이상을 사용합니다. 구독 경로는 Python 표준 라이브러리만 사용합니다. 모델을 호출할 때는 사용할 CLI에 미리 로그인하세요. 아래 명령은 저장소 루트에서 실행하며, `eng`는 영어 SRT를 모아 둔 폴더입니다. 한 파일은 폴더 대신 파일 경로를 지정하세요. 기존 명령인 `python -m subtitle_translator.course`도 그대로 동작합니다.
 
-```bash
-python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install -r requirements.txt
+```sh
+python -m subtitle_translator quota
+python -m subtitle_translator init eng --model gpt-6.3-astra --review-model gpt-6.1-terra
+python -m subtitle_translator run --lecture 1 --jobs 1 --draft-only --calls 2
+python -m subtitle_translator run --lecture 1 --jobs 1 --calls 4
+python -m subtitle_translator report
+python -m subtitle_translator usage --lecture 1
 ```
 
-### 2. 환경 변수 설정
-`.env.example` 파일을 복사하여 `.env` 파일을 만들고 OpenAI API 키를 입력하세요.
+`translation_artifacts/course/review.html`에서 초안, 수정 후보와 현재 선택된 문장을 비교하세요. `init`은 오프라인으로 실행됩니다. `run`은 지정한 호출 예산 안에서 이어집니다. 기본 수정 모델은 초안 모델이고, 모든 역할의 기본 강도는 `low`입니다.
 
-```bash
-cp .env.example .env
-```
-`.env` 파일 내용:
-```env
-OPENAI_API_KEY=your_openai_api_key_here
-```
+## CS231n처럼 두 모델이 독립 검수할 때
 
-## 💻 사용 방법
+아래 예시는 Astra 6.3으로 초안과 수정을 작성하고 Terra 6.1과 Neon으로 병렬 검수합니다. `--cross-provider`를 지정하면 두 서비스에 원문, 번역과 검수에 필요한 문맥을 보냅니다. 검수자는 상대 모델의 의견을 보지 않습니다.
 
-### 단일 파일 번역
-하나의 SRT 파일을 번역할 때 사용합니다.
-```bash
-python srt_en2ko_translator.py input.srt -o output.ko.srt
+```sh
+python -m subtitle_translator quota --provider agy
+python -m subtitle_translator --work translation_artifacts/cs231n init eng --model gpt-6.3-astra --review-model gpt-6.1-terra --second-review-model gemini-4-neon --repair-model gpt-6.3-astra --cross-provider
+python -m subtitle_translator --work translation_artifacts/cs231n run --lecture 1 --draft-only --calls 50
+python -m subtitle_translator --work translation_artifacts/cs231n status
 ```
 
-### 폴더 일괄 번역 (배치 처리)
-폴더 내의 모든 SRT 파일을 한 번에 번역합니다. 강의 영상이나 시리즈물 번역 시 용어의 일관성을 유지하는 데 유리합니다.
-```bash
-python batch_translate_srt.py ./eng_subtitles_folder --skip-existing --recursive
-```
+같은 작업 폴더로 초안을 마치고 `--draft-only`를 빼고 실행하면, 검수자가 이웃 묶음의 한국어 초안도 읽습니다. 호출 전 잔여량 확인 기준은 `--reserve`로 지정합니다. 다른 기기나 작업도 한도를 쓰므로 계정 잔여율 변화만으로 이 작업의 소비량을 계산하지 않습니다.
 
-생성된 `*.ko.srt`는 입력에서 제외합니다. 파일 실패 시 종료 코드 `1`을 반환하며,
-인증·잔액 소진·요청 설정 오류는 즉시 중단합니다. 원문 폴백이 남은 번역은 완료 파일로 저장하지 않습니다.
-`--skip-existing`은 파일 존재 여부만 확인하므로, 이전 버전이 만든 불완전한 결과는 직접 검토해야 합니다.
+## 수정과 발행 기준
 
-### 테스트
-API 키나 외부 API 호출 없이 실행합니다.
-```bash
-python -m unittest discover -s tests -v
-```
+| 상황 | 처리 |
+|---|---|
+| 숫자·식별자 표기 차이, 짧은 표시 시간, 줄바꿈 문제 | 검수 화면에 표시합니다. 이 신호만으로 문장을 다시 쓰지 않습니다. |
+| 의미 오류 | 지적된 자막과 앞뒤 두 칸 안에서 바뀐 문장과 용례만 제안받습니다. |
+| 원문 전사가 불확실함 | 해당 자막을 보호하고 사람의 확인을 기다립니다. |
+| 수정이 재검사를 통과하지 못함 | 초안을 유지하고 후보와 기각 근거를 남깁니다. |
+| 보류가 있는 강의를 영상과 대조 | `preview --lecture 1`로 검수용 SRT와 보류 목록을 만듭니다. |
+| 강의 전체 검증 또는 승인 완료 | `publish --lecture 1`이 번호·시각·용례와 SRT 재파싱을 확인한 뒤 새 판본을 저장합니다. |
 
-## 🛠 더 알아보기 (개발자용 문서)
-이 번역기는 내부적으로 복잡한 품질 검증(Quality Gates)과 복구 파이프라인(Repair Pipeline)을 통해 동작합니다. 개발 목적의 상세 설정(프롬프트, 모델 변경 등), 파이프라인 구조, 평가(Evaluation) 가이드는 아래 문서를 참고하세요.
+에이전트는 `queue --kind changed`로 초안에서 달라진 자막을, `queue --against kor`로 현재 작업과 외부 교정본의 차이를 봅니다. `queue --kind number --against kor`는 수량을 대조합니다. 예를 들어 `540 million`과 `5억 4천만`은 같은 값으로 보고, `5 million`과 `5억`은 확인 후보로 남깁니다. 경고 개수만으로 오역 수를 판단할 수 없습니다.
 
-- [👉 개발자 가이드 (Developer Guide)](docs/DEVELOPER_GUIDE.md)
+## 안내 문서
+
+- [구독 CLI 사용법](docs/COURSE.md)에서 용어집, 검수 화면, 승인, 복원과 사용량 해석을 확인하세요.
+- [기존 API 번역 명령](docs/API.md)은 별도 패키지와 API 키를 사용합니다. 구독 명령이 실패해도 API로 자동 전환하지 않습니다.
+- 개발용 전체 테스트는 `python -m pip install -r requirements.txt` 후 `python -X utf8 -m unittest discover -s tests`로 실행합니다. 외부 모델을 호출하지 않습니다.

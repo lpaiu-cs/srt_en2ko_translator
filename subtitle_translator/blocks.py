@@ -4,7 +4,7 @@ import re
 from dataclasses import dataclass, field
 from typing import List
 
-from .config import RuntimeConfig
+from .config import RuntimeConfig, SubtitleSettings
 from .grouping import group_cues_into_sentences
 from .models import Cue, TranslationBlock
 from .splitting import ts_to_ms
@@ -238,7 +238,7 @@ def _is_short_supportive_cue(text: str) -> bool:
     return 0 < len(cleaned) <= 40
 
 
-def _allow_one_more_cue(block_cues: List[Cue], next_cue: Cue, gap_ms: int, config: RuntimeConfig) -> bool:
+def _allow_one_more_cue(block_cues: List[Cue], next_cue: Cue, gap_ms: int, config: RuntimeConfig | SubtitleSettings) -> bool:
     joined = _block_text(block_cues)
     return (
         _looks_incomplete(joined)
@@ -264,7 +264,7 @@ def _sentence_windows(cues: List[Cue]) -> List[_SentenceWindow]:
     return windows
 
 
-def _context_for_block(start_pos: int, end_pos: int, windows: List[_SentenceWindow], config: RuntimeConfig) -> tuple[List[str], List[str]]:
+def _context_for_block(start_pos: int, end_pos: int, windows: List[_SentenceWindow], config: RuntimeConfig | SubtitleSettings) -> tuple[List[str], List[str]]:
     if not config.use_context_window:
         return [], []
     previous = [window.text for window in windows if window.end_pos < start_pos]
@@ -275,7 +275,7 @@ def _context_for_block(start_pos: int, end_pos: int, windows: List[_SentenceWind
 def hydrate_translation_block(
     block_cues: List[Cue],
     all_cues: List[Cue],
-    config: RuntimeConfig,
+    config: RuntimeConfig | SubtitleSettings,
     *,
     low_confidence: bool = False,
     lint_reasons: List[str] | None = None,
@@ -343,7 +343,7 @@ def _pair_score(left: List[Cue], right: List[Cue]) -> tuple[int, int]:
     return (len(left_reasons) + len(right_reasons), len(left) + len(right))
 
 
-def _combined_feasible(cues: List[Cue], config: RuntimeConfig) -> bool:
+def _combined_feasible(cues: List[Cue], config: RuntimeConfig | SubtitleSettings) -> bool:
     return (
         1 <= len(cues) <= config.block_max_cues
         and _block_duration_ms(cues) <= config.block_max_duration_ms
@@ -363,7 +363,7 @@ def _speaker_switch_risk(left: List[Cue], right: List[Cue]) -> bool:
     return False
 
 
-def _repair_block_boundaries(drafts: List[_BlockDraft], config: RuntimeConfig) -> List[_BlockDraft]:
+def _repair_block_boundaries(drafts: List[_BlockDraft], config: RuntimeConfig | SubtitleSettings) -> List[_BlockDraft]:
     if len(drafts) < 2:
         for draft in drafts:
             draft.lint_reasons = _draft_reasons(draft.cues)
@@ -450,7 +450,7 @@ def _repair_block_boundaries(drafts: List[_BlockDraft], config: RuntimeConfig) -
     return drafts
 
 
-def build_translation_blocks(cues: List[Cue], config: RuntimeConfig) -> List[TranslationBlock]:
+def build_translation_blocks(cues: List[Cue], config: RuntimeConfig | SubtitleSettings) -> List[TranslationBlock]:
     if not cues:
         return []
 
