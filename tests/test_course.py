@@ -170,6 +170,58 @@ class ProjectTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             workflow.publish(self.db, self.work)
 
+    def test_rereview_source_survives_partial_resolution(self):
+        rereview = self.issue("source", 4)
+        rereview["issues"].extend(self.issue("fix", 4)["issues"])
+        self.assertEqual(
+            self.run_job(self.draft, self.issue(), self.patch(), rereview), "needs_review"
+        )
+        row = self.row()
+        self.assertEqual(json.loads(row["draft"]), self.draft)
+        edit = {"key": row["key"], "checksum": row["checksum"], "ids": [2], "reason": "원문 대조"}
+        review.resolve(self.db, edit, "reader")
+        self.assertEqual(
+            json.loads(self.row()["faults"]),
+            [{**rereview["issues"][0], "model": self.options["review_model"]}],
+        )
+        self.assertFalse(self.row()["locked"])
+        with self.assertRaisesRegex(ValueError, "needs_review"):
+            workflow.publish(self.db, self.work)
+
+    def test_unknown_sense_in_rejected_patch_is_not_a_draft_hold(self):
+        term = {**self.draft["terms"][0], "sense": "?"}
+        patch = {**self.patch(), "terms": [term]}
+        self.assertEqual(self.run_job(self.draft, self.issue(), patch), "needs_review")
+        self.assertEqual(json.loads(self.row()["draft"]), self.draft)
+        self.assertEqual([i["kind"] for i in json.loads(self.row()["faults"])], ["fix"])
+
+    def test_held_unknown_sense_allows_independent_repair(self):
+        self.draft["terms"][1]["sense"] = "?"
+        self.assertEqual(
+            self.run_job(self.draft, self.issue(), self.patch(), self.clean), "needs_review"
+        )
+        self.assertEqual(self.provider.request.call_count, 4)
+        chosen = json.loads(self.row()["draft"])
+        self.assertEqual(chosen["cues"][0], self.patch()["cues"][0])
+        self.assertEqual(chosen["terms"], self.draft["terms"])
+        self.assertEqual(
+            json.loads(self.row()["faults"]),
+            workflow.check(self.packet, self.draft, store.configuration())[2],
+        )
+        with self.assertRaisesRegex(ValueError, "needs_review"):
+            workflow.publish(self.db, self.work)
+
+    def test_new_validation_fault_on_held_cue_rejects_repair(self):
+        self.draft["terms"][1].update(sense="?", target=2)
+        self.draft["cues"][0]["ko"] += " 사회적 편견은"
+        self.draft["cues"][1]["ko"] = "다릅니다."
+        self.assertEqual(self.run_job(self.draft, self.issue(), self.patch()), "needs_review")
+        self.assertEqual(json.loads(self.row()["draft"]), self.draft)
+        self.assertIn(
+            "missing_or_reused_form",
+            self.db.execute("SELECT data FROM revisions WHERE action='candidate'").fetchone()[0],
+        )
+
     def test_bad_category_and_untyped_opinions_cannot_trigger_repair(self):
         old = {"checked": [2, 4], "issues": [{"id": 2, "reason": "[수정] 오역"}]}
         with self.assertRaises(codex.BadReply):

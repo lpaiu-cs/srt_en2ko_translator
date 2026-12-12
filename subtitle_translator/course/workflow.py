@@ -278,6 +278,8 @@ class Runner:
                 self._record(key, "candidate", {**record, "decision": "abstained"})
                 break
             _, _, faults = check(packet, candidate, self.cfg)
+            # A protected cue may keep its original validation errors, never new ones.
+            faults = [i for i in faults if i not in unresolved]
             hard_failure = bool(faults)
             if not faults:
                 self._record(key, "candidate", {**record, "decision": "pending"})
@@ -293,8 +295,10 @@ class Runner:
             self._record(key, "candidate", {**record, "decision": decision, "faults": faults})
             if not feedback:
                 return candidate, unresolved
-            if any(i.get("kind") == "source" for i in feedback):
-                break
+            sources = [i for i in feedback if i["kind"] == "source"]
+            if sources:
+                # Reviewer doubts concern the English source. Invalid patch terms do not.
+                return draft, issues if hard_failure else issues + sources
         return draft, issues
 
     def run_job(self, row, *, draft_only=False):
