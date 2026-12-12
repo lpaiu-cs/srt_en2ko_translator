@@ -15,10 +15,11 @@ DENY = ("command", "unsandboxed", "read_file", "write_file", "read_url", "execut
 
 
 def _run(args, message=None, timeout=30):
-    with tempfile.TemporaryDirectory() as cwd:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as cwd:
         try:
             result = subprocess.run(
                 ["agy", *args],
+                check=False,
                 cwd=cwd,
                 env=_environment(),
                 input=message,

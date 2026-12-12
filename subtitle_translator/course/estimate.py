@@ -85,7 +85,7 @@ def estimate(db, usd_per_point=None):
     for row in db.execute("""SELECT jobs.key,jobs.lecture,jobs.packet,calls.model,calls.seconds,
             calls.usage,calls.stage,calls.status FROM jobs JOIN calls ON jobs.key=calls.job
             WHERE jobs.active=1 AND jobs.status IN ('validated','approved','needs_review')
-            AND calls.stage IN ('translate','review')
+            AND calls.stage IN ('translate','review','repair','rereview')
             AND calls.status IN ('ok','reused') ORDER BY calls.id"""):
         groups[row["key"]].append(row)
     if not groups:

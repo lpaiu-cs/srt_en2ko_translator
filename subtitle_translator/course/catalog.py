@@ -131,8 +131,16 @@ def candidates(lectures, names, limit=150):
     ]
 
 
+def source_files(root):
+    root = Path(root)
+    paths = [root] if root.is_file() else root.glob("*.srt")
+    return sorted(
+        p for p in paths if p.suffix.lower() == ".srt" and not p.name.lower().endswith(".ko.srt")
+    )
+
+
 def load_sources(root):
-    files = sorted(p for p in Path(root).glob("*.srt") if not p.name.lower().endswith(".ko.srt"))
+    files = source_files(root)
     if not files:
         raise ValueError("No English .srt files")
     lectures = []

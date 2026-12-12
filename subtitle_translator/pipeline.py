@@ -19,7 +19,8 @@ from .glossary import GlossaryStore
 from .metrics import TranslationMetrics
 from .models import Cue, EmittedCue, PhaseTranslationResult, RepairRequest, TranslationBlock, TranslationRequest
 from .quality import _looks_like_duplicate_proposition, post_wrap_gate, pre_wrap_gate, validate_phase_structure
-from .text import normalize_text, warn, wrap_lines, wrap_lines_candidates
+from .render import wrap_cue as _wrap_cue_with_local_rewrap
+from .text import normalize_text, warn
 from .translators import BaseTranslator
 
 
@@ -124,59 +125,6 @@ def _post_wrap_score(post_gate) -> tuple[int, int]:
 def _style_risk_occurrences(result: PhaseTranslationResult, reasons: Sequence[str]) -> int:
     allowed_risks = {STYLE_REASON_TO_RISK[reason] for reason in reasons if reason in STYLE_REASON_TO_RISK}
     return sum(1 for risk_flag in result.risk_flags if risk_flag in allowed_risks)
-
-
-def _single_cue_wrap_score(cue: Cue, config: RuntimeConfig) -> tuple[tuple[int, int, int, int, int, int, int], object]:
-    gate = post_wrap_gate([cue], config)
-    lines = cue.text.splitlines() if cue.text else []
-    max_line_len = max((len(line) for line in lines), default=0)
-    line_count_overflow = max(0, len(lines) - config.max_lines_per_cue)
-    char_overflow = sum(max(0, len(line) - config.max_chars_per_line) for line in lines)
-    imbalance = abs(len(lines[0].strip()) - len(lines[1].strip())) if len(lines) == 2 else 0
-    score = (
-        len(gate.repair_reasons),
-        line_count_overflow,
-        char_overflow,
-        len(gate.warning_reasons),
-        max_line_len,
-        imbalance,
-        len(lines),
-    )
-    return score, gate
-
-
-def _wrap_cue_with_local_rewrap(cue: Cue, text: str, config: RuntimeConfig, metrics: Optional[TranslationMetrics]) -> Cue:
-    normalized = normalize_text(text)
-    primary = Cue(
-        index=cue.index,
-        start=cue.start,
-        end=cue.end,
-        text=wrap_lines(normalized, width=config.max_chars_per_line),
-    )
-    primary_score, primary_gate = _single_cue_wrap_score(primary, config)
-    if not primary_gate.repair_reasons and not primary_gate.warning_reasons:
-        return primary
-
-    if metrics:
-        metrics.local_rewrap_attempts += 1
-
-    best = primary
-    best_score = primary_score
-    for candidate_text in wrap_lines_candidates(normalized, width=config.max_chars_per_line, max_lines=config.max_lines_per_cue):
-        candidate = Cue(
-            index=cue.index,
-            start=cue.start,
-            end=cue.end,
-            text=candidate_text,
-        )
-        candidate_score, _ = _single_cue_wrap_score(candidate, config)
-        if candidate_score < best_score:
-            best = candidate
-            best_score = candidate_score
-
-    if metrics and best.text != primary.text:
-        metrics.local_rewrap_successes += 1
-    return best
 
 
 def _wrap_phase_result(

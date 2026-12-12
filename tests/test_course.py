@@ -5,6 +5,7 @@ import json
 import os
 import sqlite3
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -14,11 +15,13 @@ from subtitle_translator.course import (
     catalog,
     codex,
     estimate,
+    repair,
     review,
     store,
     workflow,
 )
 from subtitle_translator.course.__main__ import execute, parser
+from subtitle_translator.course.usage import usage
 from subtitle_translator.models import Cue
 from subtitle_translator.srt_io import read_srt, write_srt
 
@@ -49,7 +52,12 @@ class ProjectTest(unittest.TestCase):
         self.cues = [line(2, "The bias term."), line(4, "Social bias.")]
         write_srt(self.cues, self.file)
         self.terms = json.loads(catalog.DEFAULT_TERMS.read_text(encoding="utf-8"))
-        self.options = {"model": "gpt-6-luna", "review_model": "gpt-6.1-terra", "size": 20, "repairs": 1}
+        self.options = {
+            "model": "gpt-6-luna",
+            "review_model": "gpt-6.1-terra",
+            "size": 20,
+            "repairs": 1,
+        }
         cm = store.project(self.work, create=True)
         self.db = cm.__enter__()
         self.addCleanup(cm.__exit__, None, None, None)
@@ -76,6 +84,244 @@ class ProjectTest(unittest.TestCase):
 
     def edit(self):
         return {"key": self.row()["key"], "checksum": self.row()["checksum"], "draft": self.draft}
+
+    def issue(self, kind="fix", index=2):
+        return {"checked": [2, 4], "issues": [{"id": index, "kind": kind, "reason": "의미 대조"}]}
+
+    def patch(self, text="바이어스 항이죠."):
+        return {"base": catalog.digest(self.draft), "cues": [{"id": 2, "ko": text}], "terms": []}
+
+    def test_parallel_review_retains_success_and_resumes_only_failed_peer(self):
+        self.options.update(
+            second_review=agy.NEON, cross_provider=True, second_review_effort="high"
+        )
+        self.index()
+        barrier = threading.Barrier(2, timeout=5)
+        prompts = {}
+
+        def answer(model, prompt, schema, effort):
+            if model == self.options["model"]:
+                return self.draft
+            prompts[model] = prompt
+            barrier.wait()
+            if model == agy.NEON:
+                self.assertEqual(effort, "high")
+                raise codex.Paused("quota")
+            return self.clean
+
+        self.provider.request.side_effect = answer
+        with self.assertRaisesRegex(codex.Paused, "quota"):
+            workflow.Runner(self.db, self.provider, 3).run_job(self.row())
+        self.assertEqual(len(set(prompts.values())), 1)
+        self.assertEqual(self.run_job(self.clean), "validated")
+        self.assertEqual(self.provider.request.call_count, 4)
+        self.assertEqual(self.provider.request.call_args.args[0], agy.NEON)
+        result = usage(self.db, 1)["providers"]
+        self.assertEqual(result["agy"]["statuses"], {"paused": 1, "ok": 1})
+        self.assertEqual(result["codex"]["attempts"], 2)
+
+    def test_split_budget_for_independent_reviews(self):
+        self.options.update(second_review="gpt-6.3-astra")
+        self.index()
+        with self.assertRaises(codex.Paused):
+            self.run_job(self.draft, self.clean)
+        self.assertEqual(self.run_job(self.clean), "validated")
+        self.assertEqual(self.provider.request.call_count, 3)
+        self.assertEqual(self.provider.request.call_args.args[0], "gpt-6.3-astra")
+
+    def test_rejected_candidate_preserves_initial_and_preview_cannot_publish(self):
+        self.assertEqual(
+            self.run_job(self.draft, self.issue(), self.patch(), self.issue("source")),
+            "needs_review",
+        )
+        self.assertEqual(json.loads(self.row()["draft"]), self.draft)
+        self.assertEqual(self.run_job(), "needs_review")
+        result = review.report(self.db, self.work)
+        html = Path(result["report"]).read_text(encoding="utf8")
+        self.assertIn('"decision":"rejected"', html)
+        self.assertIn("바이어스 항이죠.", html)
+        path = workflow.publish(self.db, self.work, preview=True)
+        self.assertFalse((path / "complete.json").exists())
+        self.assertEqual(read_srt(path / "Lecture 1.review.ko.srt")[0].text, "바이어스 항입니다.")
+        self.assertEqual(
+            json.loads((path / "review-only.json").read_text(encoding="utf8"))["holds"][0]["first"],
+            2,
+        )
+        with self.assertRaisesRegex(ValueError, "needs_review"):
+            workflow.publish(self.db, self.work)
+        rev = self.db.execute("SELECT max(id) FROM revisions WHERE action='candidate'").fetchone()[
+            0
+        ]
+        with self.assertRaisesRegex(ValueError, "saved job state"):
+            review.rollback(self.db, rev, "reader")
+
+    def test_hold_dominates_conflicting_fix_but_allows_other_id(self):
+        both = self.issue("source", 4)
+        both["issues"].extend(self.issue()["issues"] + self.issue("fix", 4)["issues"])
+        self.assertEqual(self.run_job(self.draft, both, self.patch(), self.clean), "needs_review")
+        chosen = json.loads(self.row()["draft"])
+        self.assertEqual(chosen["cues"][0]["ko"], "바이어스 항이죠.")
+        self.assertEqual(chosen["cues"][1], self.draft["cues"][1])
+        data = json.loads(self.provider.request.call_args_list[2].args[1].split("\nDATA\n")[1])
+        self.assertEqual(data["editable_cues"], [2])
+        self.assertEqual(data["editable_terms"], [self.draft["terms"][0]["id"]])
+        self.assertEqual(review.report(self.db, self.work)["changed_cues"], 1)
+        self.assertEqual({i["id"] for i in json.loads(self.row()["faults"])}, {4})
+        with self.assertRaises(ValueError):
+            workflow.publish(self.db, self.work)
+
+    def test_bad_category_and_untyped_opinions_cannot_trigger_repair(self):
+        old = {"checked": [2, 4], "issues": [{"id": 2, "reason": "[수정] 오역"}]}
+        with self.assertRaises(codex.BadReply):
+            self.run_job(self.draft, self.issue("guessed"), old)
+        self.assertEqual(self.row()["status"], "failed")
+        self.assertEqual(json.loads(self.row()["draft"]), self.draft)
+        self.assertEqual(self.run_job(self.issue("source")), "needs_review")
+
+    def test_empty_answer_and_invalid_merged_glossary_do_not_replace_draft(self):
+        self.assertEqual(self.run_job(self.draft, self.issue(), self.patch("")), "needs_review")
+        self.assertEqual(json.loads(self.row()["draft"]), self.draft)
+        self.assertEqual(self.provider.request.call_count, 3)
+        self.assertIn(
+            "missing_or_reused_form",
+            self.db.execute("SELECT data FROM revisions WHERE action='candidate'").fetchone()[0],
+        )
+
+    def test_patch_bounds_use_positions_and_protect_held_terms(self):
+        draft = {"cues": [{"id": n, "ko": "원문"} for n in (1, 8, 40, 100, 200, 300)], "terms": []}
+        plan = repair.plan({"mentions": []}, draft, self.issue(index=8)["issues"])
+        self.assertEqual(plan["editable_cues"], [1, 8, 40, 100])
+        patch = {"base": catalog.digest(draft), "cues": [{"id": 100, "ko": "수정"}], "terms": []}
+        self.assertEqual(repair.merge(plan, patch)["cues"][3]["ko"], "수정")
+        self.assertEqual(draft["cues"][3]["ko"], "원문")
+        for wrong in (
+            {"base": "unknown"},
+            {"cues": patch["cues"] * 2},
+            {"cues": [{"id": 200, "ko": "수정"}]},
+            {"cues": [draft["cues"][0]]},
+            {"terms": [{"id": "unknown"}]},
+        ):
+            with self.subTest(wrong=wrong), self.assertRaises(codex.BadReply):
+                repair.merge(plan, {**patch, **wrong})
+
+    def test_source_hold_and_abstention_cannot_clear_review(self):
+        patch = {**self.patch(), "cues": []}
+        self.assertEqual(self.run_job(self.draft, self.issue(), patch), "needs_review")
+        self.assertEqual(self.provider.request.call_count, 3)
+
+    def test_number_identifier_and_short_time_are_advisory(self):
+        cues = [Cue(2, "00:00:01,000", "00:00:01,013", "540 million with GPT-40."), line(4, "O(1)")]
+        write_srt(cues, self.file)
+        self.index()
+        draft = {
+            "cues": [{"id": 2, "ko": "GPT-4o로 5억 4천만입니다."}, {"id": 4, "ko": "O(1)입니다."}],
+            "terms": [],
+        }
+        self.assertEqual(self.run_job(draft, self.clean), "validated")
+        self.assertEqual(self.provider.request.call_count, 2)
+        page = Path(review.report(self.db, self.work)["report"]).read_text(encoding="utf8")
+        self.assertIn("숫자 표기 차이", page)
+        self.assertIn("cps_overflow", page)
+        self.assertTrue(workflow.publish(self.db, self.work).exists())
+
+    def test_real_quantity_error_still_repaired_after_semantic_review(self):
+        write_srt([line(2, "Only 540 million."), line(4, "That's all.")], self.file)
+        self.index()
+        self.draft = {
+            "cues": [{"id": 2, "ko": "5억뿐입니다."}, {"id": 4, "ko": "이게 다입니다."}],
+            "terms": [],
+        }
+        fix = self.issue()
+        fix["issues"][0]["reason"] = "540 million에서 4천만이 빠졌습니다."
+        self.assertEqual(
+            self.run_job(self.draft, fix, self.patch("5억 4천만뿐입니다."), self.clean), "validated"
+        )
+        self.assertEqual(json.loads(self.row()["draft"])["cues"][0]["ko"], "5억 4천만뿐입니다.")
+
+    def test_cross_provider_requires_explicit_consent_for_each_role(self):
+        for arg in ["--repair-model", "--second-review-model"]:
+            cmd = ["--work", str(self.root / "other"), "init", str(self.src), arg, agy.NEON]
+            with self.subTest(arg=arg), self.assertRaisesRegex(ValueError, "cross-provider"):
+                execute(parser().parse_args(cmd))
+        self.options.update(second_review=agy.NEON)
+        self.index()
+        with self.assertRaisesRegex(ValueError, "cross-provider"):
+            workflow.Runner(self.db, self.provider, 3)
+
+    def test_draft_only_cli_and_frozen_korean_context(self):
+        root = self.root / "cli"
+        # A long gap forces one block per packet.
+        write_srt([line(2, "One."), line(6, "Two.")], self.file)
+        cmd = ["--work", str(root)]
+
+        def cli(*args):
+            return execute(parser().parse_args(cmd + list(args)))
+
+        initial = cli("init", str(self.src), "--pack", "1", "--domain", "test course")
+        self.assertEqual(initial["packets"], 2)
+        a = {"cues": [{"id": 2, "ko": "같은 말입니다."}], "terms": []}
+        b = {"cues": [{"id": 6, "ko": "말입니다. 다음입니다."}], "terms": []}
+        self.provider.request.side_effect = [
+            a,
+            b,
+            {"checked": [2], "issues": []},
+            {"checked": [6], "issues": []},
+        ]
+        with patch("subtitle_translator.course.__main__.Subscriptions", return_value=self.provider):
+            self.assertEqual(cli("run", "--draft-only")["processed"], {"draft": 2})
+            self.assertEqual(cli("run", "--draft-only")["calls"], 0)
+            completed = cli("run", "--calls", "2")
+            self.assertEqual(completed["lecture_usage"][1]["codex"]["attempts"], 4)
+        first, second = [
+            json.loads(c.args[1].split("\nDATA\n")[1])
+            for c in self.provider.request.call_args_list[2:]
+        ]
+        self.assertEqual(first["after_ko"], b["cues"])
+        self.assertEqual(second["before_ko"], a["cues"])
+        self.assertEqual(cli("report")["boundaries"], 1)
+        self.assertEqual(cli("usage", "--lecture", "1")["providers"]["codex"]["attempts"], 4)
+        self.assertIn("test course", self.provider.request.call_args.args[1])
+
+    def test_parallel_review_duration_counts_overlap_once(self):
+        self.options.update(second_review=agy.NEON, cross_provider=True)
+        self.index()
+        self.run_job(self.draft, self.clean, self.clean)
+        with self.db:
+            for model, start in [(agy.NEON, 7), (self.options["review_model"], 10)]:
+                self.db.execute(
+                    "UPDATE calls SET seconds=5, usage=? WHERE stage='review' AND model=?",
+                    (catalog.encode({"started_unix": start}), model),
+                )
+        self.assertEqual(usage(self.db, 1)["review_active_seconds"], 8)
+
+    def test_missing_usage_and_local_reuse_are_separate(self):
+        self.provider.last = {}
+        self.run_job(self.draft, self.clean)
+        result = usage(self.db, 1)["providers"]["codex"]
+        self.assertEqual(result["missing_usage"], 2)
+        self.assertIsNone(result["observed_input"])
+        self.assertIsNone(result["overage_credits"])
+        self.options["review_model"] = "gpt-6.3-astra"
+        self.index()
+        self.provider.last = {"input_tokens": 200, "cached_input_tokens": 150, "output_tokens": 50}
+        self.run_job(self.clean)
+        result = usage(self.db, 1)["providers"]["codex"]
+        self.assertEqual(result["attempts"], 1)
+        self.assertEqual(result["observed_input"], 200)
+        self.assertEqual(result["statuses"]["reused"], 1)
+        self.assertEqual(result["missing_usage"], 0)
+
+    def test_reviewer_rejects_after_pause_without_losing_candidate(self):
+        with self.assertRaises(codex.Paused):
+            self.run_job(self.draft, self.issue(), self.patch())
+        self.assertEqual(json.loads(self.row()["draft"]), self.draft)
+        self.assertIn(
+            '"decision":"pending"',
+            Path(review.report(self.db, self.work)["report"]).read_text(encoding="utf8"),
+        )
+        self.assertEqual(self.run_job(self.issue()), "needs_review")
+        self.assertEqual(self.provider.request.call_count, 4)
+        self.assertEqual(json.loads(self.row()["draft"]), self.draft)
 
     def test_nested_forms_keep_source_order_after_korean_reordering(self):
         a, b = self.packet["mentions"]
@@ -118,7 +364,9 @@ class ProjectTest(unittest.TestCase):
         self.assertEqual(self.run_job(self.draft, self.clean), "validated")
         result = review.report(self.db, self.work)
         self.assertEqual(result["decisions"], 2)
-        decisions = [json.loads(l) for l in (self.work / "decisions.jsonl").read_text().splitlines()]
+        decisions = [
+            json.loads(l) for l in (self.work / "decisions.jsonl").read_text().splitlines()
+        ]
         self.assertEqual([r["concept"] for r in decisions], ["bias.additive", "bias.human"])
         self.assertEqual(decisions[1]["actual"], "편견")
         path = workflow.publish(self.db, self.work)
@@ -173,17 +421,20 @@ class ProjectTest(unittest.TestCase):
             workflow.publish(self.db, self.work)
 
     def test_pause_resume_replays_same_review_and_repairs_once(self):
-        bad = {"checked": [2, 4], "issues": [{"id": 2, "reason": "오역"}]}
+        bad = {"checked": [2, 4], "issues": [{"id": 2, "kind": "fix", "reason": "오역"}]}
         with self.assertRaises(codex.Paused):
             self.run_job(self.draft, bad, codex.Paused("limit"))
         self.assertEqual(self.row()["status"], "paused")
-        better = copy.deepcopy(self.draft)
-        better["cues"][0]["ko"] = "바이어스 항이죠."
+        better = {
+            "base": catalog.digest(self.draft),
+            "cues": [{"id": 2, "ko": "바이어스 항이죠."}],
+            "terms": [],
+        }
         self.assertEqual(self.run_job(better, self.clean), "validated")
         self.assertEqual(self.provider.request.call_count, 5)
         self.assertEqual(
             [x.args[0] for x in self.provider.request.call_args_list],
-            ["gpt-6-luna"] + ["gpt-6.1-terra"] * 4,
+            ["gpt-6-luna", "gpt-6.1-terra", "gpt-6-luna", "gpt-6-luna", "gpt-6.1-terra"],
         )
         self.assertEqual(estimate.estimate(self.db)["through_review"]["sample_calls"], 4)
 
@@ -237,7 +488,7 @@ class ProjectTest(unittest.TestCase):
             with store.project(self.work):
                 pass
         self.draft["terms"][0]["sense"] = "?"
-        self.assertEqual(self.run_job(self.draft), "needs_review")
+        self.assertEqual(self.run_job(self.draft, self.clean), "needs_review")
         with self.assertRaisesRegex(ValueError, "needs_review"):
             workflow.publish(self.db, self.work)
 
@@ -262,7 +513,12 @@ class ProjectTest(unittest.TestCase):
                 "UPDATE settings SET value=? WHERE name='candidates'",
                 (catalog.encode([{"term": "new term", "examples": [[1, 2, "a new term"]]}]),),
             )
-        entry = {"term": "new term", "definition": "설명", "korean": "새 용어", "example": "a new term"}
+        entry = {
+            "term": "new term",
+            "definition": "설명",
+            "korean": "새 용어",
+            "example": "a new term",
+        }
         self.provider.request.return_value = {"proposals": [entry, {**entry, "example": "made up"}]}
         result = workflow.Runner(self.db, self.provider, 1).discover(1)
         self.assertEqual(result["proposals"], [entry])
@@ -275,7 +531,9 @@ class ProjectTest(unittest.TestCase):
         mentions = catalog.occurrences(cues, names)
         self.assertEqual([x["term"] for x in mentions], ["self_attention"] * 2)
         self.assertEqual((mentions[0]["start_char"], mentions[0]["end_char"]), (2, 9))
-        packets = list(catalog.packets(1, self.file, cues, self.terms, names, store.configuration(), 1))
+        packets = list(
+            catalog.packets(1, self.file, cues, self.terms, names, store.configuration(), 1)
+        )
         self.assertEqual([c["index"] for p in packets for c in p["cues"]], [2, 4, 5])
         self.assertIn(4, [c["index"] for c in packets[0]["cues"]])
 
@@ -307,7 +565,7 @@ class ProjectTest(unittest.TestCase):
 
     def test_recheck_never_clears_existing_issues(self):
         self.run_job(self.draft, self.clean)
-        reply = {"checked": [2, 4], "issues": [{"id": 2, "reason": "원문 확인"}]}
+        reply = {"checked": [2, 4], "issues": [{"id": 2, "kind": "source", "reason": "원문 확인"}]}
         self.provider.request.side_effect = [reply]
         runner = workflow.Runner(self.db, self.provider, 1)
         runner.recheck(self.row(), "reviewer")
@@ -350,6 +608,16 @@ class ProjectTest(unittest.TestCase):
         with store.project(self.root / "test", readonly=True) as db:
             self.assertEqual(store.setting(db, "options")["review_model"], agy.NEON)
 
+    def test_single_file_project_does_not_include_unrelated_files(self):
+        self.file.with_name("Lecture 2.srt").write_bytes(self.file.read_bytes())
+        impact = store.index(self.db, self.file, self.terms, self.options, "test")
+        self.assertEqual(impact["lectures"], 1)
+        self.run_job(self.draft, self.clean)
+        out = workflow.publish(self.db, self.work)
+        self.assertEqual([p.name for p in out.glob("*.srt")], ["Lecture 1.ko.srt"])
+        with self.assertRaisesRegex(ValueError, "No English"):
+            catalog.load_sources(out / "Lecture 1.ko.srt")
+
     def test_grouped_calls_resume_from_draft(self):
         root = self.root / "batch"
         self.file.with_name("Lecture 2.srt").write_bytes(self.file.read_bytes())
@@ -375,7 +643,8 @@ class ProvidersTest(unittest.TestCase):
             os.environ, OPENAI_API_KEY="fake", GEMINI_API_KEY="fake", OPENAI_BASE_URL="fake"
         ):
             self.assertFalse(
-                {"OPENAI_API_KEY", "GEMINI_API_KEY", "OPENAI_BASE_URL"} & codex._environment().keys()
+                {"OPENAI_API_KEY", "GEMINI_API_KEY", "OPENAI_BASE_URL"}
+                & codex._environment().keys()
             )
 
     def test_codex_events_and_wrong_effort(self):
@@ -387,7 +656,9 @@ class ProvidersTest(unittest.TestCase):
             codex._parse(raw, 1)
         with self.assertRaises(codex.Paused):
             codex._parse(raw.replace("agent_message", "command_execution"), 0)
-        with patch.object(codex, "subscription", return_value={"models": {"gpt-6.3-astra": ["low"]}}):
+        with patch.object(
+            codex, "subscription", return_value={"models": {"gpt-6.3-astra": ["low"]}}
+        ):
             with self.assertRaisesRegex(codex.Paused, "effort"):
                 codex.Codex().request("gpt-6.3-astra", "", {}, effort="instant")
 
@@ -423,7 +694,11 @@ class ProvidersTest(unittest.TestCase):
             "command": {
                 "data": {
                     "groups": [
-                        {"name": "Gemini Models", "description": "Gemini 4 Hydrogen", "buckets": buckets}
+                        {
+                            "name": "Gemini Models",
+                            "description": "Gemini 4 Hydrogen",
+                            "buckets": buckets,
+                        }
                     ]
                 }
             },
@@ -464,7 +739,10 @@ class ProvidersTest(unittest.TestCase):
         for account, windows in [
             ({"type": "apiKey"}, {}),
             ({"type": "chatgpt"}, {}),
-            ({"type": "chatgpt"}, {"primary": {"usedPercent": 10}, "secondary": {"usedPercent": 95}}),
+            (
+                {"type": "chatgpt"},
+                {"primary": {"usedPercent": 10}, "secondary": {"usedPercent": 95}},
+            ),
         ]:
             with self.subTest(account=account, windows=windows):
                 process = Mock()
@@ -472,7 +750,11 @@ class ProvidersTest(unittest.TestCase):
                 process.stdout = io.StringIO(
                     "\n".join(
                         json.dumps({"id": i, "result": obj})
-                        for i, obj in [(1, {}), (2, {"account": account}), (3, {"rateLimits": windows})]
+                        for i, obj in [
+                            (1, {}),
+                            (2, {"account": account}),
+                            (3, {"rateLimits": windows}),
+                        ]
                     )
                 )
                 with patch.object(codex.subprocess, "Popen", return_value=process):
@@ -493,6 +775,7 @@ class ProvidersTest(unittest.TestCase):
             other.assert_not_called()
 
     def test_legacy_glossary_and_empty_cues(self):
+        from subtitle_translator.config import load_runtime_config
         from subtitle_translator.glossary import GlossaryStore
         from subtitle_translator.models import (
             EmittedCue,
@@ -508,6 +791,6 @@ class ProvidersTest(unittest.TestCase):
         self.assertEqual(len(terms.relevant_terms(["neural\nnetwork"])), 1)
         block = TranslationBlock([line(1, "Intro."), line(2, "Conclusion.")])
         reasons = pre_wrap_gate(
-            block, [EmittedCue(1, "도입입니다."), EmittedCue(2, "")], [], store.configuration()
+            block, [EmittedCue(1, "도입입니다."), EmittedCue(2, "")], [], load_runtime_config()
         ).repair_reasons
         self.assertIn("cue_empty", reasons)

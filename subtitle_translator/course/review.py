@@ -6,8 +6,14 @@ import json
 from collections import Counter
 from pathlib import Path
 
-from ..quality import numeric_tokens
+from ..quality import (
+    _identifier_anchor_reasons,
+    _numeric_anchor_reasons,
+    numeric_tokens,
+    post_wrap_gate,
+)
 from .catalog import digest, encode
+from .requests_log import LEGACY_VERSION
 from .store import active, atomic_write, configuration, limits, save, setting, verified
 from .workflow import VERSION, check
 
@@ -70,7 +76,9 @@ def review(db, changes, actor, *, flag=False):
 
 
 def rollback(db, revision, actor):
-    old = db.execute("SELECT * FROM revisions WHERE id=? AND job IS NOT NULL", (revision,)).fetchone()
+    old = db.execute(
+        "SELECT * FROM revisions WHERE id=? AND job IS NOT NULL", (revision,)
+    ).fetchone()
     if not old:
         raise ValueError("Unknown job revision")
     row = db.execute("SELECT * FROM jobs WHERE active=1 AND key=?", (old["job"],)).fetchone()
@@ -78,6 +86,8 @@ def rollback(db, revision, actor):
         raise ValueError("Inactive revision. Restore matching source and term version first.")
     verified(row, setting(db, "options"))
     data = json.loads(old["data"])
+    if "draft" not in data:
+        raise ValueError("Select a saved job state, not a proposal or context snapshot")
     save(
         db,
         row["key"],
@@ -102,12 +112,51 @@ def number_notes(cues, wrapped):
     ]
 
 
+def inspection_notes(cues, wrapped, cfg):
+    notes = number_notes(cues, wrapped)
+    for i, (source, cue) in enumerate(zip(cues, wrapped)):
+        nearby = " ".join(t.text for t in wrapped[max(0, i - 1) : i + 2])
+        if _numeric_anchor_reasons(source["text"], nearby):
+            notes.append(f"#{cue.index} 숫자 표기 차이 · 수량과 단위를 확인하세요.")
+        if _identifier_anchor_reasons(source["text"], nearby):
+            notes.append(f"#{cue.index} 식별자 표기 차이 · 이름과 수식을 확인하세요.")
+        reasons = post_wrap_gate([cue], cfg).repair_reasons
+        if reasons:
+            notes.append(f"#{cue.index} 표시 시간·줄바꿈 확인 · " + ", ".join(reasons))
+    return notes
+
+
+def boundary_note(left, right):
+    a, b = " ".join(left.text.split()), " ".join(right.text.split())
+    for n in range(min(len(a), len(b)), 2, -1):
+        if a[-n:] == b[:n]:
+            return f"경계 반복 후보 #{left.index}–{right.index} · {a} / {b}"
+
+
+def comparisons(db):
+    initial, proposals = {}, {}
+    for row in db.execute(
+        """SELECT job,action,data FROM revisions JOIN jobs ON job=jobs.key
+           WHERE active=1 AND action IN ('draft','candidate') ORDER BY revisions.id"""
+    ):
+        key = row["job"]
+        data = json.loads(row["data"])
+        if row["action"] == "draft":
+            initial.setdefault(key, data["draft"])
+        else:
+            proposals.setdefault(key, {})[data["attempt"]] = data
+    return initial, proposals
+
+
 def report(db, out):
     options = setting(db, "options")
     cfg = configuration()
-    if options["version"] != VERSION or options["limits"] != limits(cfg):
+    if options["version"] not in (VERSION, LEGACY_VERSION) or options["limits"] != limits(cfg):
         raise ValueError("Re-index before inspecting a different rendering version")
     jobs, usage, groups = [], [], Counter()
+    initial, proposals = comparisons(db)
+    previous = None
+    boundaries = 0
     rows = active(db)
     glossary = setting(db, "terms")
     version = digest(glossary)
@@ -116,11 +165,21 @@ def report(db, out):
         p = verified(row, options)
         total += len(p["mentions"])
         if not row["draft"] or row["draft"] == "null":
+            previous = None
             continue
         draft = json.loads(row["draft"])
         wrapped, links, _ = check(p, draft, cfg)
         pos = {c.index: i for i, c in enumerate(wrapped)}
         faults = json.loads(row["faults"])
+        notes = inspection_notes(p["cues"], wrapped, cfg)
+        if previous and jobs[-1]["lecture"] == row["lecture"]:
+            repeat = boundary_note(previous, wrapped[0])
+            if repeat:
+                notes.append(repeat)
+                jobs[-1]["notes"].append(repeat)
+                boundaries += 1
+        previous = wrapped[-1]
+        original = initial.get(row["key"], draft)
         jobs.append(
             {
                 "key": row["key"],
@@ -130,7 +189,9 @@ def report(db, out):
                 "lecture": row["lecture"],
                 "cues": p["cues"],
                 "issues": faults,
-                "notes": number_notes(p["cues"], wrapped),
+                "notes": notes,
+                "initial": original if original != draft else None,
+                "proposals": list(proposals.get(row["key"], {}).values()),
                 "links": links,
                 "rendered": [c.text for c in wrapped],
             }
@@ -161,6 +222,8 @@ def report(db, out):
             groups[link["concept"], " ".join(actual.split()) if actual else None] += 1
     payload = {
         "jobs": jobs,
+        "legacy": options["version"] == LEGACY_VERSION,
+        "boundaries": boundaries,
         "options": options,
         "packets": len(rows),
         "total": total,
@@ -173,4 +236,15 @@ def report(db, out):
     root = Path(out)
     atomic_write(root / "review.html", page.encode())
     atomic_write(root / "decisions.jsonl", "".join(encode(t) + "\n" for t in usage).encode())
-    return {"jobs": len(jobs), "decisions": len(usage), "report": str(root / "review.html")}
+    return {
+        "jobs": len(jobs),
+        "decisions": len(usage),
+        "boundaries": boundaries,
+        "changed_cues": sum(
+            before != after
+            for j in jobs
+            if j["initial"]
+            for before, after in zip(j["initial"]["cues"], j["draft"]["cues"])
+        ),
+        "report": str(root / "review.html"),
+    }

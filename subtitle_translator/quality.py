@@ -4,7 +4,7 @@ from difflib import SequenceMatcher
 import re
 from typing import Dict, Iterable, List
 
-from .config import RuntimeConfig
+from .config import RuntimeConfig, SubtitleSettings
 from .models import Cue, EmittedCue, GlossaryEntry, QualityGateResult, SchemaValidationResult, TranslationBlock
 from .splitting import ts_to_ms
 from .text import normalize_text
@@ -226,7 +226,7 @@ def _cue_cps(text: str, cue: Cue) -> float:
     return visible_chars / (duration_ms / 1000.0)
 
 
-def _cps_thresholds(config: RuntimeConfig) -> tuple[float, float, float]:
+def _cps_thresholds(config: RuntimeConfig | SubtitleSettings) -> tuple[float, float, float]:
     if config.wrap_policy == "cps_relaxed_v1":
         return (config.max_cps + 1.0, config.max_cps + 2.0, config.max_cps + 4.0)
     return (config.max_cps, config.max_cps + 2.0, config.max_cps + 4.0)
@@ -547,7 +547,7 @@ def _line_length_balance(lines: List[str]) -> bool:
     return shortest >= max(3, int(longest * 0.25))
 
 
-def post_wrap_gate(wrapped_cues: List[Cue], config: RuntimeConfig) -> QualityGateResult:
+def post_wrap_gate(wrapped_cues: List[Cue], config: RuntimeConfig | SubtitleSettings) -> QualityGateResult:
     repair: List[str] = []
     warnings: List[str] = []
     warn_threshold, repair_threshold, severe_threshold = _cps_thresholds(config)

@@ -9,7 +9,7 @@ import tempfile
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
-from ..config import load_runtime_config
+from ..config import subtitle_settings as configuration
 from .catalog import candidates, digest, encode, lexicon, load_sources, packets
 
 SCHEMA = """
@@ -17,6 +17,7 @@ CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT NOT NULL)
 CREATE TABLE IF NOT EXISTS revisions (
     id INTEGER PRIMARY KEY, time TEXT DEFAULT CURRENT_TIMESTAMP,
     actor TEXT, action TEXT, job TEXT, data TEXT);
+CREATE INDEX IF NOT EXISTS job_history ON revisions(job,action,id);
 CREATE TABLE IF NOT EXISTS jobs (
     key TEXT PRIMARY KEY, lecture INTEGER, first INTEGER, last INTEGER,
     active INTEGER, packet TEXT, status TEXT, draft TEXT, faults TEXT DEFAULT '[]',
@@ -52,8 +53,6 @@ def atomic_write(path, data):
 
 @contextmanager
 def project(root, create=False, readonly=False):
-    import fcntl  # Supported on the macOS/Linux CLI hosts.
-
     root = Path(root)
     path = root / "course.db"
     if not create and not path.is_file():
@@ -68,12 +67,22 @@ def project(root, create=False, readonly=False):
             db.close()
         return
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
-    if path.is_symlink() or (path.exists() and path.stat().st_uid != os.geteuid()):
+    if path.is_symlink() or (
+        os.name != "nt" and path.exists() and path.stat().st_uid != os.geteuid()
+    ):
         raise PermissionError("Only the owner can update this project")
-    with (root / ".lock").open("a") as lock:
+    with (root / ".lock").open("a+b") as lock:
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
+            if os.name == "nt":
+                import msvcrt
+
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except (BlockingIOError, PermissionError):
             raise RuntimeError("Another course command is running") from None
         db = sqlite3.connect(path)
         path.chmod(0o600)
@@ -105,12 +114,6 @@ def active(db, lecture=None):
                          ORDER BY lecture,first""",
         (lecture, lecture),
     ).fetchall()
-
-
-def configuration():
-    cfg = load_runtime_config(glossary_log_path="")
-    cfg.openai_api_key = ""
-    return cfg
 
 
 def limits(config):
@@ -179,13 +182,19 @@ def index(db, source, terms, options, actor, *, preview=False, allow_locked=Fals
             "candidates": candidates(lectures, names),
         }
         db.executemany(
-            "INSERT OR REPLACE INTO settings VALUES (?,?)", [(k, encode(v)) for k, v in settings.items()]
+            "INSERT OR REPLACE INTO settings VALUES (?,?)",
+            [(k, encode(v)) for k, v in settings.items()],
         )
         log(
             db,
             "index",
             actor,
-            {"terms": terms, "options": options, "impact": impact, "manifest_hash": digest(manifest)},
+            {
+                "terms": terms,
+                "options": options,
+                "impact": impact,
+                "manifest_hash": digest(manifest),
+            },
         )
     return impact
 
@@ -201,7 +210,11 @@ def save(db, key, state, draft, faults, *, actor="translator", locked=False, rea
         if cursor.rowcount != 1:
             raise ValueError("Job no longer current")
         log(
-            db, state, actor, {"draft": draft, "faults": faults, "locked": locked, "reason": reason}, key
+            db,
+            state,
+            actor,
+            {"draft": draft, "faults": faults, "locked": locked, "reason": reason},
+            key,
         )
 
 
